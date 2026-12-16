@@ -11,6 +11,8 @@ filters/openwebui-vision-router-max-filter.py   the filter (one self-contained f
 pipes/vision_followup_pipe.py                    experimental follow-up pipe
 pipes/graph_followup_pipe.py                     experimental graph/diagram pipe
 tests/test_filter.py                             offline tests (fake Ollama on 127.0.0.1)
+tests/test_structure.py, structure_images.py     offline tests of tools/vrm_structure (pictures drawn with OpenCV; skipped without numpy/OpenCV/scikit-image)
+tools/vrm_structure/                             layered pixel analysis of diagrams, tables, drawings (see its README); NOT used by the filter yet
 tools/ocr_blocks_prototype.py                    prototype only, not used by the filter: OCR text blocks with pixel coordinates
 VERSION / VERSIONING.md / CHANGELOG.md           version policy and history
 dist/RELEASE_INFO.txt                            written when a release artifact is built
@@ -22,6 +24,8 @@ dist/RELEASE_INFO.txt                            written when a release artifact
 python3 -m unittest discover -s tests -v          # needs only Python 3 and pydantic
 VRM_FILTER_PATH=/path/to/other/copy.py python3 -m unittest discover -s tests   # test another copy of the filter
 black --check filters tests && python3 -m pyflakes filters tests               # style, if installed
+black --check tools/vrm_structure tests/structure_images.py tests/test_structure.py   # the structure package is black-formatted too
+PYTHONPATH=tools python3 -m vrm_structure.report picture.png                   # layered analysis of one picture (needs the optional packages and `python3 -m vrm_structure.fetch_models`)
 ```
 
 The filter must stay importable **without** Open WebUI (that is what makes the tests possible): do not import
@@ -97,26 +101,33 @@ from `open_webui`.
   fallback chain (GPU model first, CPU model if it is busy).
 - **A `look_at_image(question, image_number)` tool** for tool-capable models, so the text model asks targeted
   questions only when it needs to (instead of the filter deciding when to look again). Needs image access from
-  the tool, e.g. a store keyed by image hash.
+  the tool, e.g. a store keyed by image hash. With OCR blocks and coordinates in front of it, Qwen4 Plain asked exactly such
+  targeted questions ("is there a coloured box at x 492-656 above 'powinno być sztywne'?"); a region argument (crop by
+  coordinates) would let it get the answer.
 - **Position-aware prompts:** ask the VLM to state where things are (top/bottom/left/right, order of text
   lines). In tests the text model hedged because the description did not say which of two text lines was on top.
 - **Persistent analysis store** (SQLite or a file) so a restart does not forget analyses; per-user keys if the
   instance is multi-tenant (today the store is shared and keyed by image hash).
-- **Exact-text OCR next to the VLM:** a classic OCR engine with a Polish model reads clean printed text exactly; the VLM supplies structure and relationships. Inject both, labelled.
-  Tried by hand on 2026-12-16 with two Polish dental diagrams (a clasp-arm tree and a table with tooth drawings), through the live router:
-  - Plain Tesseract text pasted next to the images (20:24, Qwen4 Plain): the exact wording came back, but the text has no positions, so the model
-    put boxes and table cells under the wrong parent and invented or gave up on branch headings; table: 1 of 3 right-hand cells under the right condition.
-  - Text blocks with coordinates, `[x568-881 y342-404] text` (22:50, `tools/ocr_blocks_prototype.py`; dense pass plus a sparse pass for missed text,
-    lines split at wide gaps, grouped by geometry): the tree came back nested with the text under the right branches (about 18 of 22 blocks placed
-    right with Qwen4 Plain, all 22 under the right top-level branch with qwen4-swift-iq3xxs), nothing invented (`cannot tell` for missing headings), table: 2 of 3 cells right
-    (swift: 1 of 3). So coordinates help; they do not cure everything.
-  - Still wrong or missing: (1) headings in coloured shapes (pills, white text on a dark fill) are missed by Tesseract, so the three sub-branch headings
-    were `cannot tell` (the model guessed one wrongly, flagged); (2) a table cell that lies between two conditions cannot be assigned from text positions alone,
-    the merged cell and its borders are invisible: detect lines (OpenCV) and send the grid, or ask the VLM a pointed question; (3) the text model "corrected" a
-    valid Polish word wrongly (`luki` to `łuku`): tell it to keep OCR words unless they are clearly garbled; (4) arrows and drawings (K/R arrows, teeth) were
-    again not read: that needs a stronger VLM (e.g. `qwen3-vl-8b` on the GPU), not OCR.
-  - Qwen4 Plain asked exactly the targeted questions a `look_at_image(question, image_number)` tool would answer ("is there a coloured box at x 492-656 above
-    'powinno być sztywne'?"): see the tool idea above.
+- **Layered detection next to the VLM (built, not wired in):** the VLM reads meaning well but is unreliable about positions, merged cells and arrows, so
+  exact facts come from pixel analysis and the VLM is used for meaning. Package `tools/vrm_structure` (README there has the measured numbers and caveats):
+  OCR lines with positions (PP-OCRv5 through RapidOCR, CPU), boxes and arrow-anchored edges, tables with spans, process columns, per-word colours, labelled
+  block arrows with their solid/dashed lines, picture crops. Results of 2026-12-16: 344 of 349 facts (98.6 %) on 32 synthetic pictures nobody tuned on,
+  77 of 77 on three real diagrams (in-sample). Real scans and photos will score lower.
+  - How it got here (all by hand through the live router, Qwen4 Plain): plain Tesseract text fixed wording but not layout (table: 1 of 3 cells under the right
+    condition); text blocks with coordinates helped (tree about 18 of 22 blocks placed right, table 2 of 3) but could not see merged cells, headings in
+    coloured pills, or arrows. The pixel analysis supplies those: grid with spans, boxes and edges, arrows with colour, letter, direction and line style.
+  - Live check with the report pasted next to the table image: all 5 arrow figures beside rows 3 to 5 were answered correctly and the text model preferred the
+    report over MiniCPM's whole-image reading (which had mixed up which drawing belongs to which row). MiniCPM on one cropped drawing alone: arrow colours
+    right, R direction wrong, K direction contradictory between its two passes, one invented object. So: detection for directions, line styles and positions;
+    the VLM on crops for what a drawing depicts.
+  - When OCR text is injected, tell the text model to keep OCR words unless they are clearly garbled (it once "corrected" the valid Polish word `luki` to `łuku`).
+  - Still missing: leader lines of anatomy drawings, rotated pages, handwriting, boxless tables, UI screenshots (text lines with positions only), text on
+    coloured shapes (the mobile detector misses white-on-dark pills; the 84 MB server detector helps a little).
+  - Wiring plan: a small HTTP sidecar (`POST /analyze`, image in, report text + crops out) and a filter valve `structure_service_url` (empty = off, safe default).
+    The filter appends the report under its own header (the `SUMMARY / DETAILS / OCR / UNCERTAINTY` headers stay untouched), sends each crop (a limit of a
+    few per image) to the vision model with a "what does this drawing depict" prompt that states the directions as given facts, and treats a sidecar failure
+    like any other failed analysis (named in the injected note, never cached).
+  - Candidates to compare later: PaddleOCR-VL-1.6 (0.9 B, GGUF for llama.cpp) and Qwen3-VL 8B on the GPU as the "eyes" for crops.
 - **Table and diagram prompts:** detect the image type first, then ask for a markdown table or a node/edge list.
 - **A vision service** (for example as a node of an external orchestrator) that picks the model, owns the queue and cache, and returns structured text, with the filter reduced to a thin client.
 - **Downscale for speed:** since 0.5.2 only images above `max_image_bytes` are shrunk (to fit a request limit); a smaller

@@ -3,7 +3,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 ### Added
-- (add new features here)
+- `tools/vrm_structure/`: layered pixel analysis of diagrams, tables and drawings, so that the text model gets exact
+  facts instead of a vision model's guesses: OCR text with positions (PP-OCRv5, CPU), boxes with their text,
+  arrow-anchored connections (a tree), tables with row and column spans, process columns, per-word text colours,
+  labelled block arrows (letter, colour, direction) with the solid or dashed line they touch, and picture regions cut
+  out as crops for the vision model. Measured on 32 synthetic pictures nobody tuned on: 344 of 349 facts (98.6 %);
+  on three real diagrams (in-sample) 77 of 77. See its README for the caveats and the known limits. It needs numpy,
+  OpenCV, scikit-image and rapidocr, none of which the filter itself requires, and **the filter does not use it yet**.
+- `tests/test_structure.py` (11 tests, about one second) with `tests/structure_images.py` (pictures drawn with
+  OpenCV, OCR lines passed in by hand); skipped when numpy, OpenCV or scikit-image are missing.
 
 ### Changed
 - (add behavior changes here)
