@@ -102,6 +102,9 @@ from `open_webui`.
 - **Persistent analysis store** (SQLite or a file) so a restart does not forget analyses; per-user keys if the
   instance is multi-tenant (today the store is shared and keyed by image hash).
 - **Exact-text OCR next to the VLM:** a classic OCR engine with a Polish model reads clean printed text exactly; the VLM supplies structure and relationships. Inject both, labelled.
+  Tried by hand on 2026-12-16 (Tesseract text pasted into the chat next to the images): the exact wording came back,
+  but plain OCR text has no positions, so the text model put boxes and table cells under the wrong parent. Send the OCR
+  as text blocks with coordinates (Tesseract TSV grouped by block, e.g. `[x568-881 y342-404] text`) instead.
 - **Table and diagram prompts:** detect the image type first, then ask for a markdown table or a node/edge list.
 - **A vision service** (for example as a node of an external orchestrator) that picks the model, owns the queue and cache, and returns structured text, with the filter reduced to a thin client.
 - **Downscale for speed:** since 0.5.2 only images above `max_image_bytes` are shrunk (to fit a request limit); a smaller
