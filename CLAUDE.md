@@ -11,6 +11,7 @@ filters/openwebui-vision-router-max-filter.py   the filter (one self-contained f
 pipes/vision_followup_pipe.py                    experimental follow-up pipe
 pipes/graph_followup_pipe.py                     experimental graph/diagram pipe
 tests/test_filter.py                             offline tests (fake Ollama on 127.0.0.1)
+tools/ocr_blocks_prototype.py                    prototype only, not used by the filter: OCR text blocks with pixel coordinates
 VERSION / VERSIONING.md / CHANGELOG.md           version policy and history
 dist/RELEASE_INFO.txt                            written when a release artifact is built
 ```
@@ -102,9 +103,20 @@ from `open_webui`.
 - **Persistent analysis store** (SQLite or a file) so a restart does not forget analyses; per-user keys if the
   instance is multi-tenant (today the store is shared and keyed by image hash).
 - **Exact-text OCR next to the VLM:** a classic OCR engine with a Polish model reads clean printed text exactly; the VLM supplies structure and relationships. Inject both, labelled.
-  Tried by hand on 2026-12-16 (Tesseract text pasted into the chat next to the images): the exact wording came back,
-  but plain OCR text has no positions, so the text model put boxes and table cells under the wrong parent. Send the OCR
-  as text blocks with coordinates (Tesseract TSV grouped by block, e.g. `[x568-881 y342-404] text`) instead.
+  Tried by hand on 2026-12-16 with two Polish dental diagrams (a clasp-arm tree and a table with tooth drawings), through the live router:
+  - Plain Tesseract text pasted next to the images (20:24, Qwen4 Plain): the exact wording came back, but the text has no positions, so the model
+    put boxes and table cells under the wrong parent and invented or gave up on branch headings; table: 1 of 3 right-hand cells under the right condition.
+  - Text blocks with coordinates, `[x568-881 y342-404] text` (22:50, `tools/ocr_blocks_prototype.py`; dense pass plus a sparse pass for missed text,
+    lines split at wide gaps, grouped by geometry): the tree came back nested with the text under the right branches (about 18 of 22 blocks placed
+    right with Qwen4 Plain, all 22 under the right top-level branch with qwen4-swift-iq3xxs), nothing invented (`cannot tell` for missing headings), table: 2 of 3 cells right
+    (swift: 1 of 3). So coordinates help; they do not cure everything.
+  - Still wrong or missing: (1) headings in coloured shapes (pills, white text on a dark fill) are missed by Tesseract, so the three sub-branch headings
+    were `cannot tell` (the model guessed one wrongly, flagged); (2) a table cell that lies between two conditions cannot be assigned from text positions alone,
+    the merged cell and its borders are invisible: detect lines (OpenCV) and send the grid, or ask the VLM a pointed question; (3) the text model "corrected" a
+    valid Polish word wrongly (`luki` to `łuku`): tell it to keep OCR words unless they are clearly garbled; (4) arrows and drawings (K/R arrows, teeth) were
+    again not read: that needs a stronger VLM (e.g. `qwen3-vl-8b` on the GPU), not OCR.
+  - Qwen4 Plain asked exactly the targeted questions a `look_at_image(question, image_number)` tool would answer ("is there a coloured box at x 492-656 above
+    'powinno być sztywne'?"): see the tool idea above.
 - **Table and diagram prompts:** detect the image type first, then ask for a markdown table or a node/edge list.
 - **A vision service** (for example as a node of an external orchestrator) that picks the model, owns the queue and cache, and returns structured text, with the filter reduced to a thin client.
 - **Downscale for speed:** since 0.5.2 only images above `max_image_bytes` are shrunk (to fit a request limit); a smaller
