@@ -13,6 +13,31 @@ All notable changes to this project will be documented in this file.
 
 ---
 
+## [0.5.2] - 2026-12-16
+Fix release: large pictures no longer fail with HTTP 413.
+
+### Fixed
+- **Images above about 0.8 MB failed with `HTTP 413`.** The gateway in front of the vision model was an aiohttp
+  server with its default request limit of 1 MiB, and a base64-encoded photo or full-screen screenshot is often
+  larger. The filter reported the failure honestly (`VISION ANALYSIS FAILED ... do not guess`) but could not
+  analyse the picture. Now an image above `max_image_bytes` (default 700,000 bytes) is re-encoded as JPEG before
+  the call: at full resolution while the quality can still go down (88, then 76), then scaled down in a few
+  steps. Transparency is composited on white and the EXIF rotation is applied. The analysis is still stored
+  under the original image, so the same picture is a cache hit. Needs Pillow (Open WebUI ships it); without it,
+  or when an image cannot be brought under the budget, the original is sent as before.
+- A refused request (HTTP 413) now ends with a hint naming the remedies, so the text model can tell the user.
+
+### Added
+- Valves `shrink_large_images` (default on) and `max_image_bytes` (default 700000, `0` = no limit). In block
+  mode the budget is shared by the images of one request.
+- One extra log line, only when an image is shrunk: `vision-router: shrank an image from N to M bytes (budget B)`.
+- 12 tests (77 in total); the ones that need Pillow are skipped where it is missing.
+
+### Known
+- The two follow-up pipes do not shrink images yet.
+
+---
+
 ## [0.5.1] - 2026-12-16
 Fix release: dense diagrams and tables no longer end in an empty analysis.
 

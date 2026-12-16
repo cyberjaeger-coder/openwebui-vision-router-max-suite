@@ -2,7 +2,7 @@
 title: Vision Router MAX - Filter (Ollama side-call + Multi-Image Strategy + Quality Gate + Retry + Verifier + Clarify) [stdlib]
 author: cyberjaeger
 credits: iamg30, open-webui, atgehrhardt (base), ChatGPT (OpenAI)
-version: 0.5.1
+version: 0.5.2
 required_open_webui_version: 0.3.8
 """
 
@@ -11,6 +11,7 @@ from typing import Callable, Awaitable, Any, Optional, Tuple, Literal, Dict, Lis
 from collections import OrderedDict
 import base64
 import hashlib
+import io
 import logging
 import sys
 import time
@@ -41,6 +42,86 @@ _TRUNCATED_NOTE = (
     "\n\n[VISION OUTPUT TRUNCATED: the vision model reached its output limit; everything "
     "after this point is missing. Do not invent the missing part.]"
 )
+
+
+# --- shrinking of oversized images --------------------------------------------------------------
+# Some vision backends refuse large request bodies (the SAMPO gateway is an aiohttp server with its
+# default limit of 1 MiB and answers HTTP 413). A photo or a full-screen screenshot is often larger,
+# so the filter re-encodes such an image as JPEG, and scales it down when needed, before the call.
+_MIN_SIDE = 384  # never scale the shorter side below this many pixels
+_MAX_PIXELS = 120_000_000  # do not even decode anything bigger than this
+
+
+def _pillow():
+    """(Image, ImageOps) from Pillow, or None. Open WebUI ships Pillow; the tests may not have it."""
+    try:
+        from PIL import Image, ImageOps  # type: ignore
+
+        return Image, ImageOps
+    except Exception:
+        return None
+
+
+def _flatten_for_jpeg(img: Any, Image: Any) -> Any:
+    """Convert to RGB or L: transparency is composited on white, palettes and CMYK become RGB."""
+    mode = img.mode
+    if mode in ("RGB", "L"):
+        return img
+    if mode in ("RGBA", "LA", "PA") or (mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.getchannel("A"))
+        return bg
+    if mode.startswith("I;16") or mode == "I":
+        return img.point(lambda i: i * (1.0 / 256)).convert("L")
+    return img.convert("RGB")
+
+
+def _shrink_image_bytes(raw: bytes, budget: int) -> Tuple[Optional[bytes], str]:
+    """Re-encode ``raw`` (any format Pillow reads) as a JPEG of at most ``budget`` bytes.
+
+    Keeps the resolution while the quality can still go down (small text stays readable), then scales
+    down in a few steps. Returns (jpeg_bytes, "") or (None, reason). The EXIF rotation is applied,
+    because a re-encoded JPEG loses the tag.
+    """
+    pil = _pillow()
+    if pil is None:
+        return None, "Pillow is not installed"
+    Image, ImageOps = pil
+    try:
+        img = Image.open(io.BytesIO(raw))
+        if img.size[0] * img.size[1] > _MAX_PIXELS:
+            return None, "the image has too many pixels"
+        img.load()
+        img = ImageOps.exif_transpose(img) or img
+        img = _flatten_for_jpeg(img, Image)
+        w, h = img.size
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+
+        def encode(im: Any, quality: int) -> bytes:
+            buf = io.BytesIO()
+            im.save(buf, "JPEG", quality=quality, optimize=True)
+            return buf.getvalue()
+
+        data = b""
+        for quality in (88, 76):
+            data = encode(img, quality)
+            if len(data) <= budget:
+                return data, ""
+        scale = 1.0
+        for _ in range(6):  # bytes grow roughly with the pixel count
+            scale *= max(0.3, min(0.85, (budget / max(1, len(data))) ** 0.5 * 0.93))
+            size = (max(1, int(w * scale)), max(1, int(h * scale)))
+            if min(size) < _MIN_SIDE:
+                break
+            data = encode(img.resize(size, resample), 80)
+            if len(data) <= budget:
+                return data, ""
+    except (
+        Exception
+    ) as e:  # corrupt file, a format Pillow cannot read, out of memory, ...
+        return None, f"cannot decode or re-encode the image ({type(e).__name__})"
+    return None, "it cannot get below the size budget without losing too much detail"
 
 
 def _shared_cache() -> "OrderedDict[str, Dict[str, Any]]":
@@ -224,6 +305,23 @@ class Filter:
                 "empty or cut off, retry once with think=false and the larger cap. off: always send "
                 "think=false. default: never send it. A backend that rejects the field (HTTP 400) is "
                 "remembered and not asked again."
+            ),
+        )
+        shrink_large_images: bool = Field(
+            default=True,
+            description=(
+                "Re-encode an image that is larger than 'max image bytes' as JPEG (and scale it down if "
+                "needed) before it goes to the vision model. Needs Pillow, which Open WebUI ships. Without "
+                "it the image is sent as it is. The analysis is still stored under the original image."
+            ),
+        )
+        max_image_bytes: int = Field(
+            default=700_000,
+            description=(
+                "Picture bytes (before base64) allowed in one vision request; with several images in one "
+                "request (block strategy) they share it. The SAMPO gateway refuses request bodies above "
+                "1 MiB with HTTP 413, which is about 780 KB of picture; the default leaves room for the "
+                "prompt. 0 = no limit."
             ),
         )
         max_concurrent_sidecalls: int = Field(
@@ -977,6 +1075,12 @@ class Filter:
                 except Exception:
                     body = ""
                 _last_error = f"VISION ERROR: HTTP {e.code} {e.reason}\n{body}"
+                if e.code == 413:
+                    _last_error += (
+                        f"\nHINT: the vision backend refused a request of about {len(data) // 1024} KB. "
+                        "Use a smaller picture, switch on the 'Shrink large images' valve (needs Pillow) "
+                        "or raise the request size limit of the vision backend or gateway."
+                    )
                 # 5xx errors are retriable (Ollama model still loading / OOM crash+restart)
                 if e.code >= 500 and _attempt < 2:
                     await asyncio.sleep(_retry_delays[_attempt])
@@ -998,6 +1102,44 @@ class Filter:
                 return None, "", _last_error
 
         return None, "", _last_error
+
+    def _shrink_for_backend(self, images_b64: List[str]) -> List[str]:
+        """Shrink the images that exceed the per-request byte budget. Blocking: run it in a thread."""
+        budget = int(getattr(self.valves, "max_image_bytes", 0) or 0)
+        if (
+            budget <= 0
+            or not getattr(self.valves, "shrink_large_images", True)
+            or not images_b64
+        ):
+            return images_b64
+        per_image = max(20_000, budget // len(images_b64))
+        out: List[str] = []
+        for b64 in images_b64:
+            if len(b64) * 3 // 4 <= per_image:
+                out.append(b64)
+                continue
+            try:
+                raw = base64.b64decode(b64)
+            except Exception:
+                out.append(b64)
+                continue
+            data, why = _shrink_image_bytes(raw, per_image)
+            if data is None:
+                log.warning(
+                    "vision-router: image of %d bytes was not shrunk (%s); sending it as it is",
+                    len(raw),
+                    why,
+                )
+                out.append(b64)
+            else:
+                log.info(
+                    "vision-router: shrank an image from %d to %d bytes (budget %d)",
+                    len(raw),
+                    len(data),
+                    per_image,
+                )
+                out.append(base64.b64encode(data).decode("ascii"))
+        return out
 
     async def _call_vision_ollama(
         self,
@@ -1024,6 +1166,8 @@ class Filter:
                 "VISION ERROR: Image detected but no usable image payload was found "
                 "to send to the vision model."
             )
+
+        images_b64 = await asyncio.to_thread(self._shrink_for_backend, images_b64)
 
         user_text = self._get_user_text_only(user_message)
         prompt_base = prompt_override if prompt_override else self.valves.vision_prompt

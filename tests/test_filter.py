@@ -13,6 +13,7 @@ import base64
 import copy
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import struct
@@ -27,6 +28,10 @@ FILTER_PATH = os.environ.get(
     "VRM_FILTER_PATH",
     os.path.join(HERE, "..", "filters", "openwebui-vision-router-max-filter.py"),
 )
+
+
+# the shrinking tests need Pillow (Open WebUI ships it); everything else runs without it
+HAVE_PIL = importlib.util.find_spec("PIL") is not None
 
 
 def load_module(path=FILTER_PATH):
@@ -57,6 +62,37 @@ def make_png(color=(200, 30, 30), size=8):
     )
 
 
+def make_noise_png(width, height):
+    """Stdlib only: an incompressible RGB picture, so the PNG is about width*height*3 bytes."""
+    raw = b"".join(b"\x00" + os.urandom(width * 3) for _ in range(height))
+
+    def chunk(tag, data):
+        return (
+            struct.pack(">I", len(data))
+            + tag
+            + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        )
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw, 1))
+        + chunk(b"IEND", b"")
+    )
+
+
+def make_big_png(width=1400, height=1000):
+    """A smooth picture with a little noise: a big PNG (about 1.2 MB) that JPEG handles well."""
+    from PIL import Image
+
+    grad = Image.linear_gradient("L").resize((width, height)).convert("RGB")
+    noise = Image.effect_noise((width, height), 40).convert("RGB")
+    buf = io.BytesIO()
+    Image.blend(grad, noise, 0.08).save(buf, "PNG")
+    return buf.getvalue()
+
+
 RED = base64.b64encode(make_png((200, 30, 30))).decode()
 BLUE = base64.b64encode(make_png((30, 30, 200))).decode()
 GREEN = base64.b64encode(make_png((30, 200, 30))).decode()
@@ -85,6 +121,8 @@ class FakeOllama:
         # ok | http500 | http400 | thinking_eats_budget | always_empty | empty_stop |
         # always_cut | cut | reject_think
         self.mode = "ok"
+        # like the SAMPO gateway (aiohttp default): refuse request bodies above this many bytes
+        self.max_body = None
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -96,10 +134,15 @@ class FakeOllama:
                 payload = json.loads(self.rfile.read(n).decode())
                 msg = payload["messages"][0]
                 imgs = msg.get("images") or []
+                raws = [base64.b64decode(i) for i in imgs]
                 outer.calls.append(
                     {
                         "prompt": msg.get("content", ""),
                         "tags": [tag(i) for i in imgs],
+                        "bytes": n,
+                        "raw_sizes": [len(r) for r in raws],
+                        "magic": [r[:4] for r in raws],
+                        "images": raws,
                         "model": payload.get("model"),
                         "think": payload.get("think", "unset"),
                         "num_predict": (payload.get("options") or {}).get(
@@ -107,6 +150,13 @@ class FakeOllama:
                         ),
                     }
                 )
+                if outer.max_body and n > outer.max_body:
+                    self.send_response(413)
+                    self.end_headers()
+                    self.wfile.write(
+                        f"Maximum request body size {outer.max_body} exceeded, actual body size {n}".encode()
+                    )
+                    return
                 if outer.mode in ("http500", "http400"):
                     code = 500 if outer.mode == "http500" else 400
                     self.send_response(code)
@@ -202,6 +252,7 @@ class FilterTests(unittest.TestCase):
         self.mod._shared_notes().clear()
         self.server.calls.clear()
         self.server.mode = "ok"
+        self.server.max_body = None
         self.f = self.mod.Filter()
         self.f.valves.ollama_base_url = self.server.url
         self.f.valves.vision_model_id = "fake-vlm"
@@ -1034,6 +1085,165 @@ class FilterTests(unittest.TestCase):
                 s = system_texts(out)
                 self.assertNotIn("OCR-ONLY PASS RESULT", s)
                 self.assertIn("ocr_present: no", s)
+
+    # ------------------------------------------------------- large images (0.5.2)
+    def test_large_image_valves_have_safe_defaults(self):
+        v = self.mod.Filter.Valves()
+        self.assertTrue(v.shrink_large_images)
+        self.assertEqual(v.max_image_bytes, 700_000)
+
+    @unittest.skipUnless(HAVE_PIL, "Pillow is not installed")
+    def test_large_image_is_shrunk_and_accepted_by_a_1mib_backend(self):
+        self._plain_config()
+        self.server.max_body = 1_048_576  # what the SAMPO gateway enforces
+        big = make_big_png()
+        self.assertGreater(len(big), 800_000, "test picture must be over the limit")
+        b64 = base64.b64encode(big).decode()
+        out = self.run_inlet({"messages": [user("What is this?", b64)]})
+        self.assertEqual(len(self.server.calls), 1)
+        c = self.server.calls[0]
+        self.assertLess(c["bytes"], 1_048_576)
+        self.assertLessEqual(c["raw_sizes"][0], 700_000)
+        self.assertEqual(c["magic"][0][:2], b"\xff\xd8", "re-encoded as JPEG")
+        s = system_texts(out)
+        self.assertNotIn("VISION ANALYSIS FAILED", s)
+        self.assertNotIn("data:image", dump(out))
+        # the analysis is stored under the ORIGINAL image, so the same picture is a cache hit
+        self.assertIn(self.f._img_key(b64), self.mod.Filter._CACHE)
+        self.server.calls.clear()
+        self.run_inlet({"messages": [user("What is this?", b64)]})
+        self.assertEqual(len(self.server.calls), 0)
+
+    @unittest.skipUnless(HAVE_PIL, "Pillow is not installed")
+    def test_small_images_are_sent_untouched(self):
+        self._plain_config()
+        self.run_inlet({"messages": [user("What is this?", RED)]})
+        c = self.server.calls[0]
+        self.assertEqual(c["images"][0], make_png((200, 30, 30)))
+        self.assertEqual(c["magic"][0], b"\x89PNG")
+
+    def test_max_image_bytes_zero_switches_shrinking_off(self):
+        self._plain_config()
+        self.f.valves.max_image_bytes = 0
+        noise = make_noise_png(200, 200)
+        self.run_inlet(
+            {"messages": [user("x", base64.b64encode(noise).decode())]},
+        )
+        self.assertEqual(self.server.calls[0]["images"][0], noise)
+
+    def test_without_shrinking_a_too_large_request_is_a_413_with_a_hint(self):
+        self._plain_config()
+        self.f.valves.shrink_large_images = False
+        self.server.max_body = 400_000
+        noise = make_noise_png(500, 500)  # about 750 KB
+        out = self.run_inlet(
+            {"messages": [user("x", base64.b64encode(noise).decode())]}
+        )
+        self.assertEqual(len(self.server.calls), 1, "4xx is not retried")
+        self.assertEqual(self.server.calls[0]["images"][0], noise)
+        s = system_texts(out)
+        self.assertIn("VISION ANALYSIS FAILED", s)
+        self.assertIn("HTTP 413", s)
+        self.assertIn("Shrink large images", s)
+        self.assertEqual(len(self.mod.Filter._CACHE), 0, "errors must not be cached")
+
+    def test_missing_pillow_sends_the_original_and_explains_the_413(self):
+        self._plain_config()
+        self.f.valves.max_image_bytes = 200_000
+        self.server.max_body = 400_000
+        noise = make_noise_png(500, 500)
+        with mock.patch.object(self.mod, "_pillow", return_value=None):
+            with self.assertLogs("vision_router_max", "WARNING") as logs:
+                out = self.run_inlet(
+                    {"messages": [user("x", base64.b64encode(noise).decode())]}
+                )
+        self.assertEqual(self.server.calls[0]["images"][0], noise)
+        self.assertIn("Pillow is not installed", "\n".join(logs.output))
+        s = system_texts(out)
+        self.assertIn("VISION ANALYSIS FAILED", s)
+        self.assertIn("HTTP 413", s)
+
+    def test_image_that_cannot_be_shrunk_is_sent_as_it_is(self):
+        self._plain_config()
+        self.f.valves.max_image_bytes = 20_000
+        self.server.max_body = 400_000
+        noise = make_noise_png(600, 600)  # noise cannot be squeezed into 20 KB
+        out = self.run_inlet(
+            {"messages": [user("x", base64.b64encode(noise).decode())]}
+        )
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertIn("VISION ANALYSIS FAILED", system_texts(out))
+
+    @unittest.skipUnless(HAVE_PIL, "Pillow is not installed")
+    def test_shrink_image_bytes_respects_the_budget_and_the_aspect_ratio(self):
+        from PIL import Image
+
+        big = make_big_png(1000, 800)
+        for budget in (300_000, 60_000, 30_000):
+            with self.subTest(budget=budget):
+                data, why = self.mod._shrink_image_bytes(big, budget)
+                self.assertEqual(why, "")
+                self.assertLessEqual(len(data), budget)
+                im = Image.open(io.BytesIO(data))
+                self.assertEqual(im.format, "JPEG")
+                self.assertLessEqual(im.size[0], 1000)
+                self.assertAlmostEqual(im.size[0] / im.size[1], 1000 / 800, delta=0.02)
+        data, why = self.mod._shrink_image_bytes(big, 1_000)
+        self.assertIsNone(data)
+        self.assertIn("size budget", why)
+        data, why = self.mod._shrink_image_bytes(b"not an image at all", 1_000)
+        self.assertIsNone(data)
+        self.assertIn("cannot decode", why)
+
+    @unittest.skipUnless(HAVE_PIL, "Pillow is not installed")
+    def test_resolution_is_kept_while_quality_alone_is_enough(self):
+        from PIL import Image
+
+        big = make_big_png(1000, 800)
+        data, _why = self.mod._shrink_image_bytes(big, 300_000)
+        self.assertEqual(Image.open(io.BytesIO(data)).size, (1000, 800))
+
+    @unittest.skipUnless(HAVE_PIL, "Pillow is not installed")
+    def test_exif_rotation_survives_the_reencoding(self):
+        from PIL import Image
+
+        im = Image.open(io.BytesIO(make_big_png(1200, 600)))
+        exif = Image.Exif()
+        exif[0x0112] = 6  # "rotate 90 degrees clockwise to display"
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=95, exif=exif)
+        data, why = self.mod._shrink_image_bytes(buf.getvalue(), 40_000)
+        self.assertEqual(why, "")
+        w, h = Image.open(io.BytesIO(data)).size
+        self.assertGreater(h, w, "a portrait photo must stay portrait")
+
+    @unittest.skipUnless(HAVE_PIL, "Pillow is not installed")
+    def test_transparent_png_is_flattened_on_white(self):
+        from PIL import Image
+
+        w, h = 900, 700
+        im = Image.frombytes("RGBA", (w, h), os.urandom(w * h * 4))
+        im.putalpha(0)  # fully transparent; the hidden RGB noise keeps the PNG large
+        buf = io.BytesIO()
+        im.save(buf, "PNG")
+        data, why = self.mod._shrink_image_bytes(buf.getvalue(), 100_000)
+        self.assertEqual(why, "")
+        px = Image.open(io.BytesIO(data)).convert("RGB").getpixel((5, 5))
+        self.assertTrue(all(v >= 240 for v in px), px)
+
+    @unittest.skipUnless(HAVE_PIL, "Pillow is not installed")
+    def test_block_strategy_shares_the_budget(self):
+        self._plain_config()
+        self.f.valves.multi_image_strategy = "block"
+        self.f.valves.max_image_bytes = 300_000
+        a = base64.b64encode(make_big_png(1400, 1000)).decode()
+        b = base64.b64encode(make_big_png(1300, 1000)).decode()
+        out = self.run_inlet({"messages": [user("Compare", a, b)]})
+        self.assertEqual(len(self.server.calls), 1)
+        sizes = self.server.calls[0]["raw_sizes"]
+        self.assertEqual(len(sizes), 2)
+        self.assertTrue(all(n <= 150_000 for n in sizes), sizes)
+        self.assertNotIn("VISION ANALYSIS FAILED", system_texts(out))
 
 
 if __name__ == "__main__":

@@ -33,7 +33,7 @@ from `open_webui`.
    the vision model itself) are the only reasons to leave a request untouched.
 2. **Never swallow errors, never cache them.** A failed analysis is reported to the main model
    (`VISION ANALYSIS FAILED … do not guess`) and is not stored.
-3. **Log counts only** (one INFO line per request). Never log message text, image data or file names.
+3. **Log counts only** (one INFO line per request, one more when an image is shrunk). Never log message text, image data or file names.
 4. **Do not rename or remove existing valves**: users have saved values for them. Add new valves with safe defaults.
 5. **Keep the marker contract** (`VISION_META`, `VISION_NEEDS_FOLLOWUP`, `VERIFIER_MISSING`) and the section
    headers `SUMMARY / DETAILS / OCR / UNCERTAINTY`; the pipes and the parser depend on them.
@@ -67,6 +67,10 @@ from `open_webui`.
 - Real Ollama answers HTTP 400 (`does not support thinking`) for models that cannot think when `think` is sent, so the
   filter never sends it by default (`vision_thinking = auto`) and remembers a 400.
 - An empty answer is a failure, not a result (design rule 2): never inject it, never store it.
+- A gateway in front of the vision model can refuse large bodies: an aiohttp server with its default `client_max_size` answers
+  HTTP 413 (`Maximum request body size 1048576 exceeded`; the "actual body size" it reports is only what it had read when it
+  gave up) above 1 MiB, which is about 780 KB of picture after base64. Since 0.5.2 the filter re-encodes images above
+  `max_image_bytes` (700 KB) with Pillow before the call. Raising the limit belongs to the gateway, not to this filter.
 
 ## Deploying a new version to an Open WebUI instance
 
@@ -74,7 +78,8 @@ from `open_webui`.
 2. Replace the whole code with the file from `filters/`, check the `version:` header, **Save**.
 3. Do **not** overwrite the valve values (they are stored separately from the code).
 4. Verify: send an image to a text-only model, then ask a follow-up without an image; the log must show
-   `vision-router: … current=1 …` and then `… history=1 …`.
+   `vision-router: … current=1 …` and then `… history=1 …`. Also send one picture above 1 MB: the log shows
+   `vision-router: shrank an image …` and the analysis succeeds.
 5. Rollback: paste the previous file back and save. Keep a copy of the old code before editing.
 
 ## Release checklist (see `VERSIONING.md`)
@@ -99,7 +104,8 @@ from `open_webui`.
 - **Exact-text OCR next to the VLM:** a classic OCR engine with a Polish model reads clean printed text exactly; the VLM supplies structure and relationships. Inject both, labelled.
 - **Table and diagram prompts:** detect the image type first, then ask for a markdown table or a node/edge list.
 - **A vision service** (for example as a node of an external orchestrator) that picks the model, owns the queue and cache, and returns structured text, with the filter reduced to a thin client.
-- **Downscale large images** before the vision call (smaller upload, faster inference).
+- **Downscale for speed:** since 0.5.2 only images above `max_image_bytes` are shrunk (to fit a request limit); a smaller
+  side length would also speed up CPU inference.
 - **PDF pages as images** (rasterise, then analyse).
 - **Adaptive timeouts** from measured latency of the vision backend.
 - **Skip re-ask for trivial messages** ("thanks"), by heuristic or by letting the main model request it.

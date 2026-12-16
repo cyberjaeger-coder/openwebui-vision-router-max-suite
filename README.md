@@ -230,6 +230,17 @@ Every request that contains images writes one log line with counts only, never c
 vision-router: model=<id> images=N current=N history=N cache_hits=N analyzed_now=N errors=N unreadable=N reasked=N
 ```
 
+An image that has to be shrunk adds one more line with its sizes.
+
+## Valves added in 0.5.2
+
+| Valve | Default | Meaning |
+|---|---|---|
+| `shrink_large_images` | on | Re-encode an image above `max_image_bytes` as JPEG (and scale it down if needed) before the vision call. Needs Pillow, which Open WebUI ships |
+| `max_image_bytes` | `700000` | Picture bytes (before base64) per vision request; in block mode its images share it. A gateway with a 1 MiB body limit refuses about 780 KB of picture with HTTP 413. `0` = no limit |
+
+The analysis is stored under the original image, so the same picture is still a cache hit.
+
 ## Valves added in 0.5.1
 
 | Valve | Default | Meaning |
@@ -346,6 +357,9 @@ Use this if you run small LLM/VLMs and want to avoid overload.
 - The vision backend could not be reached or returned an error. Check `ollama_base_url`, `vision_model_id`
   and that the model is loaded. Server errors and connection errors are retried automatically; client errors
   (HTTP 4xx, e.g. a wrong model name) are not.
+
+### `VISION ANALYSIS FAILED … HTTP 413`
+- The vision backend, or a gateway in front of it, refuses large request bodies (base64 makes a picture a third bigger). Since 0.5.2 the filter shrinks images above `max_image_bytes` itself. If you still see it: check that Pillow can be imported in the Open WebUI environment, lower `max_image_bytes`, or raise the request size limit of the backend (aiohttp: `web.Application(client_max_size=...)`).
 
 ### “The answer says the vision analysis is empty” or `VISION ANALYSIS FAILED … empty answer`
 - Typical for a reasoning vision model on a dense image: the thinking used the whole `max_output_tokens` budget. Since 0.5.1 the filter retries once with thinking off and a larger cap; if that also fails, raise
