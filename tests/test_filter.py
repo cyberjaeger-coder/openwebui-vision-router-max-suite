@@ -711,9 +711,7 @@ class FilterTests(unittest.TestCase):
 
     def test_emitter_is_optional(self):
         out = asyncio.run(
-            self.f.inlet(
-                {"messages": [user("x", RED)]}, __model__={"id": "text-model"}
-            )
+            self.f.inlet({"messages": [user("x", RED)]}, __model__={"id": "text-model"})
         )
         self.assertNotIn("data:image", dump(out))
 
