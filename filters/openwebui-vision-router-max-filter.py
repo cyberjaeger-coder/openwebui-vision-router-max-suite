@@ -2,7 +2,7 @@
 title: Vision Router MAX - Filter (Ollama side-call + Multi-Image Strategy + Quality Gate + Retry + Verifier + Clarify) [stdlib]
 author: cyberjaeger
 credits: iamg30, open-webui, atgehrhardt (base), ChatGPT (OpenAI)
-version: 0.5.0
+version: 0.5.1
 required_open_webui_version: 0.3.8
 """
 
@@ -33,7 +33,14 @@ def get_last_user_message_item(messages: list) -> dict | None:
     return None
 
 
-_CACHE_FORMAT = "1"  # bump when the stored analysis format changes
+_CACHE_FORMAT = "2"  # bump when the stored analysis format changes (2: empty answers are never served)
+
+# Appended to a vision answer that stopped at the output limit, so the text model knows the
+# end is missing instead of treating a cut-off answer as complete.
+_TRUNCATED_NOTE = (
+    "\n\n[VISION OUTPUT TRUNCATED: the vision model reached its output limit; everything "
+    "after this point is missing. Do not invent the missing part.]"
+)
 
 
 def _shared_cache() -> "OrderedDict[str, Dict[str, Any]]":
@@ -49,6 +56,20 @@ def _shared_cache() -> "OrderedDict[str, Dict[str, Any]]":
         holder.cache = OrderedDict()
         sys.modules["_vision_router_max_store"] = holder
     return holder.cache
+
+
+def _shared_notes() -> Dict[str, Dict[str, Any]]:
+    """What this process has learned about each vision backend (memory only, per process).
+
+    Lives in the same holder module as the cache, so it also survives re-imports.
+    """
+    holder = sys.modules.get("_vision_router_max_store")
+    if holder is None:
+        _shared_cache()  # creates the holder
+        holder = sys.modules["_vision_router_max_store"]
+    if not hasattr(holder, "notes"):  # holder made by an older version of this file
+        holder.notes = {}
+    return holder.notes
 
 
 class Filter:
@@ -182,8 +203,28 @@ class Filter:
 
         # --- Performance / low-hardware guards ---
         max_output_tokens: int = Field(
-            default=650,
-            description="Ollama num_predict cap for side-calls (lower = faster, less CPU/RAM).",
+            default=2000,
+            description=(
+                "Ollama num_predict cap for one vision call. Dense diagrams, tables and documents need "
+                "1000+ tokens, and a vision model that 'thinks' spends part of the budget on that. "
+                "Simple photos stop early, so a high cap costs nothing there."
+            ),
+        )
+        max_output_tokens_retry: int = Field(
+            default=4000,
+            description=(
+                "num_predict cap for the one automatic retry when the first vision answer was empty or cut "
+                "off at the cap. While this process runs, later calls start with it."
+            ),
+        )
+        vision_thinking: Literal["auto", "off", "default"] = Field(
+            default="auto",
+            description=(
+                "Reasoning ('thinking') of the vision model. auto: backend default; if an answer comes back "
+                "empty or cut off, retry once with think=false and the larger cap. off: always send "
+                "think=false. default: never send it. A backend that rejects the field (HTTP 400) is "
+                "remembered and not asked again."
+            ),
         )
         max_concurrent_sidecalls: int = Field(
             default=1,
@@ -878,6 +919,86 @@ class Filter:
             return resp.read().decode("utf-8", errors="replace")
 
     # ---------- stdlib ollama call ----------
+    def _backend_notes(self) -> Dict[str, Any]:
+        key = f"{(self.valves.ollama_base_url or '').rstrip('/')}|{self.valves.vision_model_id}"
+        return _shared_notes().setdefault(key, {})
+
+    async def _vision_http(
+        self,
+        prompt: str,
+        images_b64: List[str],
+        num_predict: int,
+        think: Optional[bool],
+        timeout_s: int,
+    ) -> Tuple[Optional[str], str, str]:
+        """One Ollama /api/chat round trip, with the retries for 5xx and connection errors.
+
+        Returns (answer, done_reason, error). On failure ``answer`` is None and ``error`` is a
+        "VISION ERROR: ..." text.
+        """
+        payload: Dict[str, Any] = {
+            "model": self.valves.vision_model_id,
+            "stream": False,
+            "messages": [{"role": "user", "content": prompt, "images": images_b64}],
+            "options": {
+                "temperature": self.valves.temperature,
+                "num_predict": int(num_predict),
+            },
+        }
+        if think is not None:
+            payload["think"] = bool(think)
+
+        url = self.valves.ollama_base_url.rstrip("/") + "/api/chat"
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            url, data=data, headers={"Content-Type": "application/json"}, method="POST"
+        )
+
+        _last_error: str = ""
+        _retry_delays = [5, 15]  # seconds to wait before each retry attempt
+
+        for _attempt in range(3):  # 1 original + 2 retries
+            try:
+                async with self._get_sem():
+                    raw = await asyncio.to_thread(self._urlopen_text, req, timeout_s)
+                j = json.loads(raw)
+                msg = j.get("message") if isinstance(j, dict) else None
+                if not isinstance(msg, dict) or "content" not in msg:
+                    return None, "", f"VISION ERROR: Unexpected response: {j}"
+                content = msg.get("content")
+                return (
+                    content if isinstance(content, str) else "",
+                    str(j.get("done_reason") or ""),
+                    "",
+                )
+            except urllib.error.HTTPError as e:
+                try:
+                    body = e.read().decode("utf-8", errors="replace")
+                except Exception:
+                    body = ""
+                _last_error = f"VISION ERROR: HTTP {e.code} {e.reason}\n{body}"
+                # 5xx errors are retriable (Ollama model still loading / OOM crash+restart)
+                if e.code >= 500 and _attempt < 2:
+                    await asyncio.sleep(_retry_delays[_attempt])
+                    continue
+                return None, "", _last_error
+            except Exception as e:
+                _last_error = f"VISION ERROR: {repr(e)}"
+                # Connection errors are retriable (Ollama process restarting)
+                _err_str = repr(e).lower()
+                if (
+                    any(
+                        k in _err_str
+                        for k in ("connection", "refused", "reset", "timeout", "broken")
+                    )
+                    and _attempt < 2
+                ):
+                    await asyncio.sleep(_retry_delays[_attempt])
+                    continue
+                return None, "", _last_error
+
+        return None, "", _last_error
+
     async def _call_vision_ollama(
         self,
         user_message: dict,
@@ -914,70 +1035,93 @@ class Filter:
         if extra_context:
             prompt += f"\n\nEXTRA CONTEXT:\n{extra_context}"
 
-        payload = {
-            "model": self.valves.vision_model_id,
-            "stream": False,
-            "messages": [{"role": "user", "content": prompt, "images": images_b64}],
-            "options": {
-                "temperature": self.valves.temperature,
-                "num_predict": int(
-                    getattr(self.valves, "max_output_tokens", 650) or 650
-                ),
-            },
-        }
-
-        url = self.valves.ollama_base_url.rstrip("/") + "/api/chat"
-        data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            url, data=data, headers={"Content-Type": "application/json"}, method="POST"
-        )
-
         timeout_s = (
             int(timeout_override_s)
             if timeout_override_s is not None
             else int(self.valves.vision_timeout_s)
         )
 
-        _last_error: str = ""
-        _retry_delays = [5, 15]  # seconds to wait before each retry attempt
+        notes = self._backend_notes()
+        mode = str(getattr(self.valves, "vision_thinking", "auto") or "auto").lower()
+        base = max(64, int(getattr(self.valves, "max_output_tokens", 2000) or 2000))
+        big = max(
+            base, int(getattr(self.valves, "max_output_tokens_retry", 4000) or 4000)
+        )
 
-        for _attempt in range(3):  # 1 original + 2 retries
-            try:
-                async with self._get_sem():
-                    raw = await asyncio.to_thread(self._urlopen_text, req, timeout_s)
-                j = json.loads(raw)
-                return j.get("message", {}).get(
-                    "content", f"VISION ERROR: Unexpected response: {j}"
+        def think_for(escalated: bool) -> Optional[bool]:
+            if mode == "default" or notes.get("think_unsupported"):
+                return None
+            return False if (mode == "off" or escalated) else None
+
+        async def attempt(
+            budget: int, think: Optional[bool], t_out: int
+        ) -> Tuple[Optional[str], str, str]:
+            text, reason, err = await self._vision_http(
+                prompt, images_b64, budget, think, t_out
+            )
+            if (
+                err
+                and think is not None
+                and "HTTP 400" in err
+                and "think" in err.lower()
+            ):
+                # this backend does not know the field: remember, ask again without it
+                notes["think_unsupported"] = True
+                text, reason, err = await self._vision_http(
+                    prompt, images_b64, budget, None, t_out
                 )
-            except urllib.error.HTTPError as e:
-                try:
-                    body = e.read().decode("utf-8", errors="replace")
-                except Exception:
-                    body = ""
-                _last_error = f"VISION ERROR: HTTP {e.code} {e.reason}\n{body}"
-                # 5xx errors are retriable (Ollama model still loading / OOM crash+restart)
-                if e.code >= 500 and _attempt < 2:
-                    _delay = _retry_delays[_attempt]
-                    await asyncio.sleep(_delay)
-                    continue
-                return _last_error
-            except Exception as e:
-                _last_error = f"VISION ERROR: {repr(e)}"
-                # Connection errors are retriable (Ollama process restarting)
-                _err_str = repr(e).lower()
-                if (
-                    any(
-                        k in _err_str
-                        for k in ("connection", "refused", "reset", "timeout", "broken")
-                    )
-                    and _attempt < 2
-                ):
-                    _delay = _retry_delays[_attempt]
-                    await asyncio.sleep(_delay)
-                    continue
-                return _last_error
+            return text, reason, err
 
-        return _last_error
+        started_big = bool(notes.get("escalate"))
+        budget = big if started_big else base
+        top_cap = budget  # the largest output cap tried, for the failure message
+        # a larger output cap needs more time: double the timeout for it
+        text, reason, err = await attempt(
+            budget, think_for(started_big), timeout_s * 2 if started_big else timeout_s
+        )
+        if err:
+            return err
+
+        # An empty or cut-off answer usually means the model spent its output budget on reasoning.
+        # Ask once more: thinking off (if the backend allows it) and a larger budget.
+        if (
+            reason == "length"
+            and not started_big
+            and (big > base or think_for(True) is not None)
+        ):
+            log.warning(
+                "vision-router: vision answer %s at the %d-token cap; retrying once with %d tokens%s",
+                "empty" if not (text or "").strip() else "cut off",
+                budget,
+                big,
+                ", thinking off" if think_for(True) is False else "",
+            )
+            top_cap = big
+            t2, r2, e2 = await attempt(big, think_for(True), timeout_s * 2)
+            if not e2 and (t2 or "").strip():
+                if (
+                    (not (text or "").strip())
+                    or r2 != "length"
+                    or len(t2) > len(text or "")
+                ):
+                    text, reason, budget = t2, r2, big
+                    notes["escalate"] = True  # later calls start with the larger budget
+            elif e2 and not (text or "").strip():
+                return e2
+
+        if not (text or "").strip():
+            log.warning(
+                "vision-router: vision model returned an empty answer (stop=%s, cap=%d)",
+                reason or "unknown",
+                top_cap,
+            )
+            return (
+                "VISION ERROR: the vision model returned an empty answer "
+                f"(stop reason: {reason or 'unknown'}, output cap {top_cap} tokens)."
+            )
+        if reason == "length":
+            text = text.rstrip() + _TRUNCATED_NOTE
+        return text
 
     # ---------- verifier parsing (hard) ----------
     def _parse_verifier(self, txt: str) -> Tuple[bool, str, str]:
@@ -1171,7 +1315,7 @@ class Filter:
                     images_override=[img_b64],
                     timeout_override_s=timeout_img,
                 )
-                ocr_attach = f"\n\nOCR-ONLY PASS RESULT:\n{ocr_only}"
+                ocr_attach = self._ocr_attach_text(ocr_only)
 
         # verifier pass
         verifier_text = ""
@@ -1231,6 +1375,14 @@ class Filter:
             "verifier_missing": verifier_missing,
             "ocr_present": ocr_present,
         }
+
+    @staticmethod
+    def _ocr_attach_text(ocr_only: Optional[str]) -> str:
+        """Text to attach for an OCR-only pass; '' when the pass failed or found nothing."""
+        t = (ocr_only or "").strip()
+        if not t or t.startswith("VISION ERROR"):
+            return ""
+        return f"\n\nOCR-ONLY PASS RESULT:\n{ocr_only}"
 
     def _make_short_summary(self, blocks: List[Dict[str, Any]]) -> str:
         # very light summarizer without another LLM call:
@@ -1364,6 +1516,9 @@ class Filter:
         if ent.get("fmt") != _CACHE_FORMAT:
             return None
         if qk is not None and ent.get("qk") != qk:
+            return None
+        if not str((ent.get("block") or {}).get("vision_text") or "").strip():
+            self._CACHE.pop(key, None)  # never serve an empty analysis
             return None
         self._CACHE.move_to_end(key)
         return ent["block"]
@@ -1626,7 +1781,7 @@ class Filter:
                     images_override=selected,
                     timeout_override_s=int(self.valves.vision_timeout_s),
                 )
-                ocr_attach = f"\n\nOCR-ONLY PASS RESULT:\n{ocr_only}"
+                ocr_attach = self._ocr_attach_text(ocr_only)
 
         verifier_text = ""
         verifier_ok = True

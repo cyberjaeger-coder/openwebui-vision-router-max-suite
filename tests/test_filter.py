@@ -82,7 +82,9 @@ class FakeOllama:
 
     def __init__(self):
         self.calls = []
-        self.mode = "ok"  # ok | http500 | http400
+        # ok | http500 | http400 | thinking_eats_budget | always_empty | empty_stop |
+        # always_cut | cut | reject_think
+        self.mode = "ok"
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -99,6 +101,10 @@ class FakeOllama:
                         "prompt": msg.get("content", ""),
                         "tags": [tag(i) for i in imgs],
                         "model": payload.get("model"),
+                        "think": payload.get("think", "unset"),
+                        "num_predict": (payload.get("options") or {}).get(
+                            "num_predict"
+                        ),
                     }
                 )
                 if outer.mode in ("http500", "http400"):
@@ -107,15 +113,37 @@ class FakeOllama:
                     self.end_headers()
                     self.wfile.write(b"boom")
                     return
+                if outer.mode == "reject_think" and "think" in payload:
+                    self.send_response(400)
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"fake-vlm does not support thinking"}')
+                    return
                 prompt = msg.get("content", "")
                 t = tag(imgs[0]) if imgs else "none"
-                if "strict verifier" in prompt:
+                cap = (payload.get("options") or {}).get("num_predict") or 0
+                done = "stop"
+                if outer.mode == "thinking_eats_budget" and (
+                    payload.get("think") is not False and cap < 3000
+                ):
+                    text, done = (
+                        "",
+                        "length",
+                    )  # a thinking model: no room left to answer
+                elif outer.mode == "always_empty":
+                    text, done = "", "length"
+                elif outer.mode == "empty_stop":
+                    text, done = "", "stop"
+                elif outer.mode == "always_cut" or (outer.mode == "cut" and cap < 3000):
+                    text, done = good_analysis(t)[:200], "length"
+                elif "strict verifier" in prompt:
                     text = "VERDICT: PASS\nREASON:\nok\nMISSING:\n- nothing\nHALLUCINATION_RISK: LOW"
                 elif "OCR-only extraction" in prompt:
                     text = "OCR:\nTEST 4821"
                 else:
                     text = good_analysis(t)
-                data = json.dumps({"message": {"content": text}}).encode()
+                data = json.dumps(
+                    {"message": {"content": text}, "done_reason": done}
+                ).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -171,6 +199,7 @@ class FilterTests(unittest.TestCase):
 
     def setUp(self):
         self.mod.Filter._CACHE.clear()
+        self.mod._shared_notes().clear()
         self.server.calls.clear()
         self.server.mode = "ok"
         self.f = self.mod.Filter()
@@ -840,6 +869,171 @@ class FilterTests(unittest.TestCase):
         out = self.run_inlet({"messages": [user("Please read the text on it", RED)]})
         self.assertIn("OCR-ONLY PASS RESULT", system_texts(out))
         self.assertIn("TEST 4821", system_texts(out))
+
+    # ------------------------------------------- reasoning models / empty answers
+    def _plain_config(self):
+        """Like a typical saved setup: quality gate off, so call counts are exact."""
+        self.f.valves.enable_quality_gate = False
+
+    def test_empty_answer_retries_with_thinking_off_and_a_bigger_budget(self):
+        self._plain_config()
+        self.server.mode = "thinking_eats_budget"
+        out = self.run_inlet({"messages": [user("What is this?", RED)]})
+        c = self.server.calls
+        self.assertEqual(len(c), 2)
+        self.assertEqual((c[0]["think"], c[0]["num_predict"]), ("unset", 2000))
+        self.assertEqual((c[1]["think"], c[1]["num_predict"]), (False, 4000))
+        s = system_texts(out)
+        self.assertIn(f"[img:{tag(RED)}]", s)
+        self.assertNotIn("VISION ANALYSIS FAILED", s)
+        self.assertEqual(len(self.mod.Filter._CACHE), 1)
+        # what the process learned is used for the next image: one call, larger budget
+        self.server.calls.clear()
+        out2 = self.run_inlet({"messages": [user("And this?", BLUE)]})
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertEqual(
+            (self.server.calls[0]["think"], self.server.calls[0]["num_predict"]),
+            (False, 4000),
+        )
+        self.assertIn(f"[img:{tag(BLUE)}]", system_texts(out2))
+
+    def test_escalated_retry_gets_a_longer_timeout(self):
+        self._plain_config()
+        self.server.mode = "thinking_eats_budget"
+        seen = []
+        orig = self.f._vision_http
+
+        async def spy(prompt, images, num_predict, think, timeout_s):
+            seen.append(timeout_s)
+            return await orig(prompt, images, num_predict, think, timeout_s)
+
+        self.f._vision_http = spy
+        self.run_inlet({"messages": [user("What is this?", RED)]})
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[1], seen[0] * 2)
+
+    def test_call_that_starts_with_the_large_cap_gets_the_longer_timeout(self):
+        self._plain_config()
+        self.server.mode = "thinking_eats_budget"
+        self.run_inlet({"messages": [user("What is this?", RED)]})  # learns "escalate"
+        seen = []
+        orig = self.f._vision_http
+
+        async def spy(prompt, images, num_predict, think, timeout_s):
+            seen.append((num_predict, timeout_s))
+            return await orig(prompt, images, num_predict, think, timeout_s)
+
+        self.f._vision_http = spy
+        self.run_inlet({"messages": [user("And this?", BLUE)]})
+        self.assertEqual(seen, [(4000, int(self.f.valves.vision_timeout_s) * 2)])
+
+    def test_empty_answer_is_reported_as_failure_and_not_cached(self):
+        self._plain_config()
+        self.server.mode = "always_empty"
+        out = self.run_inlet({"messages": [user("What is this?", RED)]})
+        self.assertEqual(len(self.server.calls), 2, "first try + one escalated retry")
+        s = system_texts(out)
+        self.assertIn("VISION ANALYSIS FAILED", s)
+        self.assertIn("empty answer", s)
+        self.assertIn("Do NOT guess", s)
+        self.assertNotIn("data:image", dump(out))
+        self.assertEqual(
+            len(self.mod.Filter._CACHE), 0, "empty answers must not be cached"
+        )
+        # asking again must try again, not reuse the failure
+        self.server.calls.clear()
+        self.run_inlet({"messages": [user("What is this?", RED)]})
+        self.assertGreaterEqual(len(self.server.calls), 1)
+
+    def test_empty_answer_without_length_stop_is_an_error_without_retry(self):
+        self._plain_config()
+        self.server.mode = "empty_stop"
+        out = self.run_inlet({"messages": [user("What is this?", RED)]})
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertIn("VISION ANALYSIS FAILED", system_texts(out))
+        self.assertEqual(len(self.mod.Filter._CACHE), 0)
+
+    def test_cut_off_answer_is_marked_as_incomplete(self):
+        self._plain_config()
+        self.server.mode = "always_cut"
+        out = self.run_inlet({"messages": [user("What is this?", RED)]})
+        s = system_texts(out)
+        self.assertEqual(s.count("VISION OUTPUT TRUNCATED"), 1)
+        self.assertNotIn("VISION ANALYSIS FAILED", s)
+        self.assertEqual(len(self.server.calls), 2)
+
+    def test_cut_off_answer_is_replaced_by_the_complete_retry(self):
+        self._plain_config()
+        self.server.mode = "cut"
+        out = self.run_inlet({"messages": [user("What is this?", RED)]})
+        s = system_texts(out)
+        self.assertNotIn("VISION OUTPUT TRUNCATED", s)
+        self.assertIn("UNCERTAINTY:", s)
+        self.assertEqual(len(self.server.calls), 2)
+
+    def test_thinking_off_valve_sends_think_false_at_once(self):
+        self._plain_config()
+        self.f.valves.vision_thinking = "off"
+        self.run_inlet({"messages": [user("What is this?", RED)]})
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertIs(self.server.calls[0]["think"], False)
+
+    def test_thinking_default_valve_never_sends_think(self):
+        self._plain_config()
+        self.f.valves.vision_thinking = "default"
+        self.server.mode = "thinking_eats_budget"
+        out = self.run_inlet({"messages": [user("What is this?", RED)]})
+        c = self.server.calls
+        self.assertEqual([x["think"] for x in c], ["unset", "unset"])
+        self.assertEqual([x["num_predict"] for x in c], [2000, 4000])
+        self.assertIn(f"[img:{tag(RED)}]", system_texts(out))
+
+    def test_backend_that_rejects_think_is_remembered(self):
+        self._plain_config()
+        self.f.valves.vision_thinking = "off"
+        self.server.mode = "reject_think"
+        out = self.run_inlet({"messages": [user("What is this?", RED)]})
+        self.assertEqual([x["think"] for x in self.server.calls], [False, "unset"])
+        self.assertIn(f"[img:{tag(RED)}]", system_texts(out))
+        self.server.calls.clear()
+        self.run_inlet({"messages": [user("And this?", BLUE)]})
+        self.assertEqual([x["think"] for x in self.server.calls], ["unset"])
+
+    def test_cache_never_serves_an_empty_analysis(self):
+        key = self.f._img_key(RED)
+        self.f._cache_put(key, {"vision_text": "  \n"}, "q")
+        self.assertIsNone(self.f._cache_get(key))
+        self.assertNotIn(key, self.mod.Filter._CACHE)
+
+    def test_cache_entries_of_the_old_format_are_ignored(self):
+        key = self.f._img_key(RED)
+        self.f._cache_put(key, {"vision_text": "SUMMARY:\nx"}, "q")
+        self.assertIsNotNone(self.f._cache_get(key))
+        self.mod.Filter._CACHE[key]["fmt"] = "1"
+        self.assertIsNone(self.f._cache_get(key))
+
+    def test_ocr_pass_that_finds_nothing_is_not_attached(self):
+        for ocr_result in ("", "   ", "VISION ERROR: HTTP 500 boom"):
+            with self.subTest(ocr_result=ocr_result):
+                self.mod.Filter._CACHE.clear()
+                orig = self.f._call_vision_ollama
+
+                async def fake(user_message, prompt_override=None, _r=ocr_result, **kw):
+                    if prompt_override is None:
+                        return good_analysis("x").replace(
+                            "No text visible in the picture.", ""
+                        )
+                    return _r
+
+                self.f._call_vision_ollama = fake
+                self.f.valves.enable_vision_retry = False
+                out = self.run_inlet(
+                    {"messages": [user("Please read the text on it", RED)]}
+                )
+                self.f._call_vision_ollama = orig
+                s = system_texts(out)
+                self.assertNotIn("OCR-ONLY PASS RESULT", s)
+                self.assertIn("ocr_present: no", s)
 
 
 if __name__ == "__main__":

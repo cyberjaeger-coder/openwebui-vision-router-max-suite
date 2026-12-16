@@ -55,6 +55,19 @@ from `open_webui`.
   verified.
 - Status events (`__event_emitter__`) travel through the websocket; without it the status lines are not shown.
 
+## Facts about vision backends (observed with MiniCPM-V 4.6 behind llama.cpp, 2026-12-16)
+
+- The model **thinks** before it answers (llama.cpp returns it as `reasoning_content`). The thinking counts against
+  `num_predict`. On a dense diagram it used the whole old default of 650 tokens, so `content` was **empty** and
+  the stop reason was `length`. With thinking on, a complete answer needed about 3000 tokens (about 60 s on CPU);
+  with `think: false` about 1000 tokens (about 20 s).
+- The llama.cpp OpenAI endpoint switches thinking off per request with `chat_template_kwargs: {"enable_thinking": false}`.
+  An Ollama-style shim has to translate `think: false` into that; one that only forwards `content` and ignores `think`
+  makes thinking impossible to switch off and hides the reasoning.
+- Real Ollama answers HTTP 400 (`does not support thinking`) for models that cannot think when `think` is sent, so the
+  filter never sends it by default (`vision_thinking = auto`) and remembers a 400.
+- An empty answer is a failure, not a result (design rule 2): never inject it, never store it.
+
 ## Deploying a new version to an Open WebUI instance
 
 1. Admin → Functions → ⋯ next to the filter → **Edit**.
@@ -83,6 +96,9 @@ from `open_webui`.
   lines). In tests the text model hedged because the description did not say which of two text lines was on top.
 - **Persistent analysis store** (SQLite or a file) so a restart does not forget analyses; per-user keys if the
   instance is multi-tenant (today the store is shared and keyed by image hash).
+- **Exact-text OCR next to the VLM:** a classic OCR engine with a Polish model reads clean printed text exactly; the VLM supplies structure and relationships. Inject both, labelled.
+- **Table and diagram prompts:** detect the image type first, then ask for a markdown table or a node/edge list.
+- **A vision service** (for example as a node of an external orchestrator) that picks the model, owns the queue and cache, and returns structured text, with the filter reduced to a thin client.
 - **Downscale large images** before the vision call (smaller upload, faster inference).
 - **PDF pages as images** (rasterise, then analyse).
 - **Adaptive timeouts** from measured latency of the vision backend.

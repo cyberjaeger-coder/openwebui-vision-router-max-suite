@@ -13,6 +13,43 @@ All notable changes to this project will be documented in this file.
 
 ---
 
+## [0.5.1] - 2026-12-16
+Fix release: dense diagrams and tables no longer end in an empty analysis.
+
+### Fixed
+- **An empty vision answer was accepted as a valid analysis.** A vision model that "thinks" (a reasoning
+  VLM, e.g. MiniCPM-V 4.6 served by llama.cpp) can spend the whole `num_predict` budget on reasoning and
+  return an empty answer text with stop reason `length`. The filter treated that as success, injected an
+  empty analysis, stored it, and the text model answered that nothing was readable. Now an empty or cut-off
+  answer triggers one automatic retry with thinking off (`think: false`) and a larger budget
+  (`max_output_tokens_retry`). If the answer is still empty, the main model is told
+  `VISION ANALYSIS FAILED ... do not guess` and nothing is stored.
+- An answer that stopped at the output cap is marked `[VISION OUTPUT TRUNCATED ...]` so the text model does
+  not present a cut-off description as complete.
+- An OCR-only pass that returned nothing (or an error) is no longer attached, and `VISION_META` no longer
+  reports `ocr_present: yes` for it.
+- The in-memory analysis store never serves an entry with empty text, and ignores entries written by
+  earlier versions (cache format 2), so analyses that were stored empty by 0.5.0 are not reused.
+
+### Added
+- Valve `vision_thinking` (`auto` | `off` | `default`): `auto` keeps the backend default and switches
+  thinking off for the retry; `off` always sends `think: false`; `default` never sends it. A backend that
+  rejects the field with HTTP 400 (Ollama for models that cannot think) is remembered and not asked again.
+- Valve `max_output_tokens_retry` (default 4000).
+- The process remembers per backend and model that the larger budget was needed, so later calls do not
+  repeat the failed first attempt (memory only; empty after a restart).
+- 12 offline tests (64 in total).
+
+### Changed
+- `max_output_tokens` default 650 -> 2000. A dense one-page diagram needed about 1000 tokens with thinking
+  off and about 3000 with thinking on; simple photos stop early, so the higher cap costs nothing there.
+
+### Known
+- The experimental pipes keep their own 650-token calls and do not have the new handling.
+- A shim that translates Ollama requests into llama.cpp's OpenAI endpoint should forward `think: false` as
+  `chat_template_kwargs: {"enable_thinking": false}`. Without it the retry still works, but only through
+  the larger budget (slower).
+
 ## [0.5.0] - 2026-12-16
 Follow-up release: the filter now handles the whole conversation, not just the newest message.
 

@@ -230,6 +230,19 @@ Every request that contains images writes one log line with counts only, never c
 vision-router: model=<id> images=N current=N history=N cache_hits=N analyzed_now=N errors=N unreadable=N reasked=N
 ```
 
+## Valves added in 0.5.1
+
+| Valve | Default | Meaning |
+|---|---|---|
+| `max_output_tokens` | `2000` | Output cap (`num_predict`) of one vision call. Was `650` before 0.5.1 |
+| `max_output_tokens_retry` | `4000` | Cap for the one automatic retry when the first answer was empty or cut off |
+| `vision_thinking` | `auto` | `auto`: backend default, and `think: false` for the retry; `off`: always `think: false`; `default`: never send `think` |
+
+If the vision model is a **reasoning model**, its thinking counts against the output cap. On a dense page that can
+use the whole budget and leave an empty answer. The filter notices this (empty answer, stop reason `length`),
+retries once with thinking off and the larger cap, and remembers what worked for as long as the process runs.
+If the answer is still empty the main model is told that the analysis failed, so it does not guess.
+
 ---
 
 ## Example valve configuration (starter)
@@ -247,7 +260,7 @@ openwebui_base_url: "http://localhost:8080"
 
 multi_image_strategy: "last"      # recommended for LowHW
 max_concurrent_sidecalls: 1
-max_output_tokens: 450            # LowHW: 350–450, Balanced: 650
+max_output_tokens: 2000          # default; dense diagrams and tables need 1000+ (LowHW: 800)
 max_injected_chars: 12000
 
 enable_vision_retry: true
@@ -263,7 +276,8 @@ Use this if you run small LLM/VLMs and want to avoid overload.
 
 - `max_concurrent_sidecalls = 1`
 - `vision_timeout_s = 60–90`
-- `max_output_tokens = 350–450`
+- `max_output_tokens = 800` (dense tables and diagrams may be cut off; such answers are marked as truncated)
+- `vision_thinking = "off"` if your vision model is a reasoning model
 - `multi_image_strategy = "last"`
 - `enable_vision_retry = false` (or `true` if you accept extra compute)
 - `enable_ocr_focus_pass = true` (only triggers when the user asks for text and OCR is missing)
@@ -274,7 +288,7 @@ Use this if you run small LLM/VLMs and want to avoid overload.
 ### Preset B — Balanced (recommended default)
 - `max_concurrent_sidecalls = 1`
 - `vision_timeout_s = 90`
-- `max_output_tokens = 650`
+- `max_output_tokens = 2000`
 - `multi_image_strategy = "last"`
 - `enable_vision_retry = true`
 - `enable_ocr_focus_pass = true`
@@ -285,7 +299,8 @@ Use this if you run small LLM/VLMs and want to avoid overload.
 ### Preset C — MaxAccuracy (power users)
 - `max_concurrent_sidecalls = 1–2` (only if your hardware can handle it)
 - `vision_timeout_s = 120`
-- `max_output_tokens = 900–1200`
+- `max_output_tokens = 3000`
+- `max_output_tokens_retry = 6000`
 - `multi_image_strategy = "sequential"` (only if you routinely send multiple relevant images)
 - `enable_vision_retry = true`
 - `enable_ocr_focus_pass = true`
@@ -304,6 +319,9 @@ Use this if you run small LLM/VLMs and want to avoid overload.
   a new question therefore takes about as long as the first question. Use `reask_earlier_images = 0` if you
   prefer speed.
 - The analysis store is in memory only (see above).
+- Dense diagrams and tables are the hard case. Structure usually survives, but the exact wording of small text is
+  limited by the size of the vision model: a small model misreads letters (accents, similar-looking words) and may
+  invent words in crowded boxes. For exact quotes, compare against the original or use a larger vision model.
 - The status lines the filter emits (“Vision analysis…”, “Earlier image analysis reused…”) travel through
   Open WebUI's websocket. If the websocket does not connect in your deployment (for example behind a reverse
   proxy that does not forward upgrade requests), you will not see them; the filter itself is not affected.
@@ -328,6 +346,14 @@ Use this if you run small LLM/VLMs and want to avoid overload.
 - The vision backend could not be reached or returned an error. Check `ollama_base_url`, `vision_model_id`
   and that the model is loaded. Server errors and connection errors are retried automatically; client errors
   (HTTP 4xx, e.g. a wrong model name) are not.
+
+### “The answer says the vision analysis is empty” or `VISION ANALYSIS FAILED … empty answer`
+- Typical for a reasoning vision model on a dense image: the thinking used the whole `max_output_tokens` budget. Since 0.5.1 the filter retries once with thinking off and a larger cap; if that also fails, raise
+  `max_output_tokens_retry` or set `vision_thinking = off`.
+- If your Ollama-compatible endpoint is a shim in front of llama.cpp, make it forward `think: false` as
+  `chat_template_kwargs: {"enable_thinking": false}`; otherwise only the larger budget helps, and calls take about
+  three times as long.
+- An answer ending in `[VISION OUTPUT TRUNCATED …]` hit the cap: raise `max_output_tokens`.
 
 ### “Follow-up answers are vague or say the details are missing”
 - Keep `reask_earlier_images` at 1 or higher so a new question is put to the vision model again, and check
