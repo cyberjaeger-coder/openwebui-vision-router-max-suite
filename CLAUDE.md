@@ -1,0 +1,92 @@
+# CLAUDE.md — developer notes for the Vision Router MAX Suite
+
+Open WebUI **filter** that gives any text-only LLM the ability to "see": it sends the image to an Ollama vision
+model (side-call), injects the analysis as a system message and removes the raw image from the request.
+Two optional **pipes** (follow-ups) ship alongside. See `README.md` for the user-facing description.
+
+## Layout
+
+```text
+filters/openwebui-vision-router-max-filter.py   the filter (one self-contained file, stdlib + pydantic)
+pipes/vision_followup_pipe.py                    experimental follow-up pipe
+pipes/graph_followup_pipe.py                     experimental graph/diagram pipe
+tests/test_filter.py                             offline tests (fake Ollama on 127.0.0.1)
+VERSION / VERSIONING.md / CHANGELOG.md           version policy and history
+dist/RELEASE_INFO.txt                            written when a release artifact is built
+```
+
+## Commands
+
+```bash
+python3 -m unittest discover -s tests -v          # needs only Python 3 and pydantic
+VRM_FILTER_PATH=/path/to/other/copy.py python3 -m unittest discover -s tests   # test another copy of the filter
+black --check filters tests && python3 -m pyflakes filters tests               # style, if installed
+```
+
+The filter must stay importable **without** Open WebUI (that is what makes the tests possible): do not import
+from `open_webui`.
+
+## Design rules (do not break these)
+
+1. **A text-only model must never receive a raw image.** If anything goes wrong, `_emergency_strip` removes the
+   images and tells the model. Bypass rules (`skip_model_ids`, `native_vision_id_patterns`, `skip_pipe_models`,
+   the vision model itself) are the only reasons to leave a request untouched.
+2. **Never swallow errors, never cache them.** A failed analysis is reported to the main model
+   (`VISION ANALYSIS FAILED … do not guess`) and is not stored.
+3. **Log counts only** (one INFO line per request). Never log message text, image data or file names.
+4. **Do not rename or remove existing valves**: users have saved values for them. Add new valves with safe defaults.
+5. **Keep the marker contract** (`VISION_META`, `VISION_NEEDS_FOLLOWUP`, `VERIFIER_MISSING`) and the section
+   headers `SUMMARY / DETAILS / OCR / UNCERTAINTY`; the pipes and the parser depend on them.
+6. Network access goes through `urllib` in worker threads (`asyncio.to_thread`); do not block the event loop.
+7. Every behaviour change needs a test in `tests/test_filter.py`.
+
+## Facts about Open WebUI the filter relies on (observed in 0.14.0; re-check after upgrades)
+
+- The **whole chat is rebuilt from the database and resent on every turn**, so an image from an earlier message
+  is present in the request of a later, text-only message. The filter therefore inspects all user messages.
+- Image URLs are converted to base64 data URIs **before** inlet filters run, so file downloads (and the
+  `openwebui_api_key` valve) are normally not needed.
+- Function modules are cached by their source text; saving new code in the editor takes effect on the next
+  request without restarting Open WebUI. The analysis store additionally lives in `sys.modules`, so it survives
+  re-imports (older versions execute the code again on each request).
+- Filters selected for a request are the Global ones plus the ones attached to the model, de-duplicated.
+- Inlet filters run before the `features` handling (image generation etc.). Image editing in saved chats reads
+  the image from the stored chat, not from the message list the filter edits; in temporary chats this was not
+  verified.
+- Status events (`__event_emitter__`) travel through the websocket; without it the status lines are not shown.
+
+## Deploying a new version to an Open WebUI instance
+
+1. Admin → Functions → ⋯ next to the filter → **Edit**.
+2. Replace the whole code with the file from `filters/`, check the `version:` header, **Save**.
+3. Do **not** overwrite the valve values (they are stored separately from the code).
+4. Verify: send an image to a text-only model, then ask a follow-up without an image; the log must show
+   `vision-router: … current=1 …` and then `… history=1 …`.
+5. Rollback: paste the previous file back and save. Keep a copy of the old code before editing.
+
+## Release checklist (see `VERSIONING.md`)
+
+1. Bump `VERSION` and the `version:` header in the filter **and both pipes**.
+2. Add a `CHANGELOG.md` entry (Added / Changed / Fixed).
+3. Update `README.md` when valves or behaviour change.
+4. `python3 -m unittest discover -s tests` must pass.
+5. Commit, tag `vX.Y.Z`, create the GitHub release; `dist/RELEASE_INFO.txt` describes the built artifact.
+
+## Improvement backlog (ideas, not promises)
+
+- **Faster vision for follow-ups:** a GPU-hosted VLM (seconds instead of tens of seconds on CPU), or a
+  fallback chain (GPU model first, CPU model if it is busy).
+- **A `look_at_image(question, image_number)` tool** for tool-capable models, so the text model asks targeted
+  questions only when it needs to (instead of the filter deciding when to look again). Needs image access from
+  the tool, e.g. a store keyed by image hash.
+- **Position-aware prompts:** ask the VLM to state where things are (top/bottom/left/right, order of text
+  lines). In tests the text model hedged because the description did not say which of two text lines was on top.
+- **Persistent analysis store** (SQLite or a file) so a restart does not forget analyses; per-user keys if the
+  instance is multi-tenant (today the store is shared and keyed by image hash).
+- **Downscale large images** before the vision call (smaller upload, faster inference).
+- **PDF pages as images** (rasterise, then analyse).
+- **Adaptive timeouts** from measured latency of the vision backend.
+- **Skip re-ask for trivial messages** ("thanks"), by heuristic or by letting the main model request it.
+- **CI:** a GitHub Actions workflow that runs the tests on every push and pull request.
+- **Pipes:** re-validate or retire them. They read images from the message list they receive and rely on
+  markers that the filter injects per request and that are not stored in the chat history.

@@ -13,6 +13,59 @@ All notable changes to this project will be documented in this file.
 
 ---
 
+## [0.5.0] - 2026-12-16
+Follow-up release: the filter now handles the whole conversation, not just the newest message.
+
+### Fixed
+- **Images from earlier messages reached the text model.** Open WebUI resends the complete chat on every
+  turn, but the filter only looked at the newest user message. After one image, every later text-only
+  message carried that image to the main model again. Depending on the backend this ended in
+  `image input is not supported … provide the mmproj` (HTTP 500), or in `request exceeds the available
+  context size` (HTTP 400) when the request was routed to a small-context model. Every user message is
+  now inspected, analysed once and stripped.
+- Only real images count as images. Documents in `files` (PDF, text, …) are no longer analysed as images
+  or removed from the message.
+- Vision backend failures are no longer swallowed: the main model is told `VISION ANALYSIS FAILED … do
+  not guess`, and failed analyses are never cached. Overload (HTTP 5xx) and connection errors are retried
+  with back-off; client errors (HTTP 4xx) are not.
+- A crash inside the router can no longer leak raw images to a text model (emergency strip + notice).
+- Parsing: an empty `OCR:` section no longer swallows the following section, and headers such as
+  `DETAILS (bullets):` are recognised.
+
+### Added
+- **Follow-up questions about earlier images.** Analyses are kept in a small in-memory cache (by image
+  hash) and reused on later turns; images are numbered conversation-wide (`IMAGE 1`, `IMAGE 2`, …) and a
+  short text marker is left where an image was removed.
+- **Look again for a new question** (`reask_earlier_images`, `reask_window_turns`): a follow-up without a
+  new image can ask the vision model about the earlier image again, because the first description may not
+  mention what the user asks now. The stored analysis is reused for the same question, when the vision
+  backend fails, and for images outside the window.
+- **Question-aware reuse for the newest message:** the same image sent again with a different question is
+  analysed again instead of being served from the cache.
+- **Safe to use as a Global filter:** `skip_model_ids`, `native_vision_id_patterns` (natively
+  vision-capable models are bypassed) and `skip_pipe_models`.
+- New valves: `history_images`, `max_history_images`, `reask_earlier_images`, `reask_window_turns`,
+  `cache_max_entries`, `cache_ttl_s`, `annotate_stripped_images`, `injection_position`,
+  `skip_model_ids`, `native_vision_id_patterns`, `skip_pipe_models`, `openwebui_api_key`, `debug_log`.
+- One log line per request, counts only (never message or image content):
+  `vision-router: model=… images=N current=N history=N cache_hits=N analyzed_now=N errors=N unreadable=N reasked=N`
+- Offline test suite in `tests/` (52 tests, standard library only; a fake Ollama server on `127.0.0.1`).
+- `CLAUDE.md`: developer notes (commands, release checklist, design rules, improvement backlog).
+
+### Changed
+- Includes the changes that ran as unreleased builds 0.4.2–0.4.6: no import from `open_webui.utils.misc`
+  (the module now loads outside Open WebUI, which is what makes the tests possible),
+  `openwebui_api_key` for authenticated file downloads, retry with back-off on backend errors.
+- The analysis block is injected once per request as a single system message (before the last user message
+  by default; `injection_position = first_system` merges it into the first system message).
+- README rewritten: installation as attached or Global filter, follow-up behaviour, troubleshooting, and
+  repaired formatting (unclosed code block, stray tags).
+- The two follow-up pipes only received a version bump (not changed, not re-validated in this release).
+  They read images from the message list they receive; the filter skips pipe "models" by default
+  (`skip_pipe_models`), so they get the original messages.
+
+---
+
 ## [0.3.9] - 2026-01-08
 ### Added
 - Low-hardware safeguards: token cap, injection trimming, concurrency limiting.
