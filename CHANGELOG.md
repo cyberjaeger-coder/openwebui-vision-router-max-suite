@@ -69,6 +69,17 @@ Minor release: the optional **Vision Service**. The filter finds it by itself an
   trusted for ten minutes at a time; if it fails later, that is reported (`IMAGE STRUCTURE ANALYSIS FAILED (...)`)
   and the block is not stored.
 - The pixel analysis of an image starts next to the vision call, so it adds no waiting time.
+- **The report no longer loses the long texts of boxes and lines.** The outline of the connections, the process columns, the
+  loose boxes and the list of free text lines show only the first 60, 90 and 110 characters of a text (so the structure
+  stays readable), and until now that was all the text model got: on a tree diagram with long box texts only 34 % of the
+  words of the picture reached it (74 of 219), although the OCR under it had read 98 %. Now every text that was shortened
+  is repeated in full in a last section, `FULL TEXT`, with the box id (`[b4]`) or the position of the line, at most 1200
+  characters per entry and 4000 characters in all (then one line says how many more were left out). Nothing is added when
+  nothing was shortened, and table cells were never shortened. The section comes last, so the filter's `structure_max_chars`
+  trim (which cuts the tail) removes it first and the structure stays. A report that reads differently must not be
+  answered from analyses stored with the old text: the store key now includes `REPORT_FORMAT` (`vrm_structure/__init__.py`;
+  bump it whenever the report text changes), so analyses stored by an earlier build of 0.6.0 are simply not found again.
+  Tests: 4 for the report (long box texts, nothing added without need, the two limits, a long free line) and 2 for the key.
 - Log lines (counts only, as before): one per structure call, one when a service is found, one per minute when none is.
 
 ### Fixed

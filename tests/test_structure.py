@@ -83,6 +83,60 @@ class StructureTests(unittest.TestCase):
             ],
         )
 
+    # ------------------------------------------------------------------ nothing is lost to the shortening
+    def test_long_box_texts_are_repeated_in_full_after_the_structure(self):
+        text = report.render(self.analyze(images.long_text_tree_image))
+        outline = [l for l in text.splitlines() if l.lstrip().startswith("- [")]
+        self.assertTrue(
+            [l for l in outline if l.endswith('…"')], "the outline shortens long boxes"
+        )
+        head, sep, full = text.partition("\nFULL TEXT (")
+        self.assertTrue(sep, "the report has a FULL TEXT section")
+        for words in (images.LONG_A, images.LONG_B):
+            self.assertIn(
+                '"%s"' % " ".join(words), full
+            )  # the whole text of the box, in one entry
+            self.assertNotIn(
+                " ".join(words), head
+            )  # and only there: the outline stays short
+        self.assertNotIn(
+            "Root node", full
+        )  # a text that was not shortened is not repeated
+        self.assertEqual(
+            [l for l in full.splitlines() if l.startswith("  [")].__len__(), 2
+        )
+        self.assertTrue(
+            text.rstrip().endswith('BRAVO"'), "FULL TEXT is the last section"
+        )
+
+    def test_nothing_is_added_when_nothing_was_shortened(self):
+        text = report.render(self.analyze(images.tree_image))
+        self.assertNotIn("FULL TEXT", text)
+
+    def test_the_full_text_section_is_bounded(self):
+        info = self.analyze(images.long_text_tree_image)
+        with mock.patch.object(report, "FULL_TEXT_MAX_CHARS", 120):
+            text = report.render(info)
+        full = text.partition("\nFULL TEXT (")[2]
+        self.assertEqual(len([l for l in full.splitlines() if l.startswith("  [")]), 1)
+        self.assertIn("(… 1 more shortened texts are not repeated here)", full)
+        with mock.patch.object(
+            report, "FULL_TEXT_ENTRY_MAX", 40
+        ):  # one single text is cut as well
+            text = report.render(info)
+        self.assertIn('…"', text.partition("\nFULL TEXT (")[2])
+        self.assertNotIn("BRAVO", text)
+
+    def test_a_long_free_line_is_repeated_in_full(self):
+        text = report.render(self.analyze(images.long_line_page_image))
+        self.assertIn("TEXT LINES (no boxes, tables or arrows were found", text)
+        head, sep, full = text.partition("\nFULL TEXT (")
+        self.assertTrue(sep)
+        self.assertIn(images.LONG_LINE, full)
+        self.assertNotIn(
+            "THE LAST WORDS", head
+        )  # the list of lines showed 110 characters of it
+
     # ------------------------------------------------------------------ tables
     def test_table_with_merged_cells_and_coloured_words(self):
         info = self.analyze(images.table_image)

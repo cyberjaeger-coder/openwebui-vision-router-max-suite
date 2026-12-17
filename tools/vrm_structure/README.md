@@ -57,8 +57,8 @@ never sent and, if sent anyway, never used.
 | `POST /analyze` | pixel analysis only: `{"image_b64", "crops": N}` returns `{"report", "figures": [{"id", "bbox", "facts", "png_b64"}], "n_figures", "size"}` (protocol 1, for filters older than 0.6.0) |
 | `POST /v1/analyze` | the whole analysis: `{"image_b64", "question", "valves": {…}}` returns JSON lines, `{"status": …}` while it works, then `{"block", "cached", "ms"}` or `{"error"}` |
 
-* **Store.** Finished analyses go to a SQLite file (mode 0600, 30 days, 3000 entries, key = engine version + image hash +
-  question + valves), so a restart of Open WebUI or of the service forgets nothing. Only complete analyses are stored: an
+* **Store.** Finished analyses go to a SQLite file (mode 0600, 30 days, 3000 entries, key = engine version + report format
+  (`REPORT_FORMAT` in `__init__.py`, bumped whenever the report text changes) + image hash + question + valves), so a restart of Open WebUI or of the service forgets nothing. Only complete analyses are stored: an
   error or a partly failed analysis is reported and never stored.
 * **Queue.** One whole-image analysis at a time (`VRM_MAX_CONCURRENT`); the others wait and say so in their status line.
 * **Guards.** Bodies above 32 MiB and pictures above 24 MiB are refused; pictures above 100 megapixels are refused before
@@ -79,6 +79,23 @@ FIGURE f1 at x1065-1375 y277-447 - it sits to the right of table row 3 (a drawin
   - block arrow labelled "K", light green, points right; its tip touches a solid vertical line at x=1159
   - block arrow labelled "R", light yellow, points left; its tip touches a dashed vertical line at x=1303
 ```
+
+The outline, the columns, the loose boxes and the free text lines show a text only up to 60, 90 and 110 characters
+(`TREE_CLIP`, `BOX_CLIP`, `LINE_CLIP` in `report.py`) so that the structure stays easy to read. Every text that was
+shortened is repeated in full in a last section, so the text model never has less than the OCR read:
+
+```text
+CONNECTIONS (arrows run parent -> child; indentation = depth):
+- [b1] "Root node"
+  - [b2] "stabilizes the denture during horizontal movements and keep…"
+FULL TEXT (the OCR text of the boxes and lines whose text is shortened above; [bN] is the box with that id; keep these words unless they are clearly garbled):
+  [b2] "stabilizes the denture during horizontal movements and keeps contact with the tooth ALPHA"
+```
+
+At most 1200 characters per entry and 4000 in all (`FULL_TEXT_ENTRY_MAX`, `FULL_TEXT_MAX_CHARS`); beyond that one line says
+how many shortened texts are not repeated. Nothing is added when nothing was shortened. The section comes last because the
+filter's `structure_max_chars` trim cuts the tail. On a tree diagram with long box texts the words that reached the text
+model went from 34 % (74 of 219) to the share the OCR reads.
 
 ## How well does it work (measured 2026-12-16; read the caveats)
 

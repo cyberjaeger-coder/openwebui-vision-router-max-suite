@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import threading
+import types
 import unittest
 import urllib.error
 import urllib.request
@@ -109,6 +110,25 @@ class ServiceCase(unittest.TestCase):
 
     def crop_calls(self):
         return [c for c in self.vlm.calls if "cut-out of ONE drawing" in c["prompt"]]
+
+
+class CacheKeyTests(unittest.TestCase):
+    """Stored analyses are keyed by, among others, the format of the pixel report: a report that reads differently
+    must not be answered from analyses made with the old text."""
+
+    def key(self):
+        mod = types.SimpleNamespace(_CACHE_FORMAT="2")
+        valves = types.SimpleNamespace(model_dump=lambda: {"vision_thinking": "off"})
+        return service._cache_key(mod, b"picture", valves, "What is this?")
+
+    def test_the_key_names_the_report_format(self):
+        self.assertIn("|r%s|" % service.REPORT_FORMAT, self.key())
+
+    def test_another_report_format_is_another_key(self):
+        before = self.key()
+        with mock.patch.object(service, "REPORT_FORMAT", service.REPORT_FORMAT + "9"):
+            self.assertNotEqual(before, self.key())
+        self.assertEqual(before, self.key())
 
 
 class WholeAnalysisTests(ServiceCase):

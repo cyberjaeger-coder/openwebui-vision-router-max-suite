@@ -146,7 +146,8 @@ from `open_webui`.
   coordinates) would let it get the answer.
 - **Position-aware prompts:** ask the VLM to state where things are (top/bottom/left/right, order of text
   lines). In tests the text model hedged because the description did not say which of two text lines was on top.
-- **Persistent analysis store:** built into the Vision Service in 0.6.0 (SQLite, 30 days, 3000 entries, mode 0600; key = engine version, image hash,
+- **Persistent analysis store:** built into the Vision Service in 0.6.0 (SQLite, 30 days, 3000 entries, mode 0600; key = engine version, report format
+  (`REPORT_FORMAT` in `tools/vrm_structure/__init__.py`: **bump it whenever the text of the pixel report changes**, or stored analyses keep the old text), image hash,
   question, valves). Still open: per-user keys if the instance is multi-tenant (the store is shared between users).
 - **Layered detection next to the VLM (built; wired in since 0.6.0 as the Vision Service):** the VLM reads meaning well but is unreliable about positions, merged cells and arrows, so
   exact facts come from pixel analysis and the VLM is used for meaning. Package `tools/vrm_structure` (README there has the measured numbers and caveats):
@@ -161,6 +162,9 @@ from `open_webui`.
     right, R direction wrong, K direction contradictory between its two passes, one invented object. So: detection for directions, line styles and positions;
     the VLM on crops for what a drawing depicts.
   - When OCR text is injected, tell the text model to keep OCR words unless they are clearly garbled (it once "corrected" the valid Polish word `luki` to `łuku`).
+  - The report shows long box texts and free lines shortened (60/90/110 characters) so the structure stays readable, and repeats every shortened text in full
+    in its last section `FULL TEXT` (≤1200 per entry, ≤4000 in all). Found 2026-12-17 by counting ground-truth words: without it only 34 % of the words of
+    a tree diagram reached the text model while the OCR under it read 98 %. Keep that section last: the filter's `structure_max_chars` trim cuts the tail.
   - Still missing: leader lines of anatomy drawings, rotated pages, handwriting, boxless tables, UI screenshots (text lines with positions only), text on
     coloured shapes (the mobile detector misses white-on-dark pills; the 84 MB server detector helps a little).
   - How it is wired in (0.6.0, done): filter valve `vision_service_url` (default `auto`: probe `http://127.0.0.1:8791/health`, 2 s, a miss is remembered for 60 s;

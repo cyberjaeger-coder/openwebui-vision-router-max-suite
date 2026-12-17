@@ -207,3 +207,46 @@ def text_page_image(path):
     ]
     cv2.imwrite(path, img)
     return lines
+
+
+LONG_A = [  # three lines in one box: together longer than the 60 characters the outline shows
+    "stabilizes the denture during",
+    "horizontal movements and keeps",
+    "contact with the tooth ALPHA",
+]
+LONG_B = [
+    "resists the vertical forces that",
+    "pull the denture off the ridge",
+    "thanks to the spring BRAVO",
+]
+
+
+def long_text_tree_image(path):
+    """Root -> two children whose boxes hold three lines of text each (more than the outline shows)."""
+    img = np.full((560, 900, 3), 255, np.uint8)
+    lines = box(img, 330, 20, 570, 80, fill=(120, 190, 250), text="Root node")
+    kids = [(40, 200, 440, 340, LONG_A), (470, 200, 860, 340, LONG_B)]
+    for x0, y0, x1, y1, words in kids:
+        lines += box(img, x0, y0, x1, y1)
+        lines += [put(img, w, x0 + 14, y0 + 16 + 38 * i) for i, w in enumerate(words)]
+    cv2.line(img, (450, 82), (450, 140), BLACK, 1, cv2.LINE_AA)
+    cv2.line(img, (240, 140), (665, 140), BLACK, 1, cv2.LINE_AA)
+    for x0, y0, x1, _, _ in kids:
+        arrow(img, ((x0 + x1) // 2, 140), ((x0 + x1) // 2, y0 - 2))
+    cv2.imwrite(path, img)
+    return lines
+
+
+LONG_LINE = (
+    "one single line of a plain text page that is longer than the hundred and ten characters "
+    "the list of lines shows, ending in THE LAST WORDS"
+)
+
+
+def long_line_page_image(path):
+    """Only one very long line of text on a white page (no boxes, no table, no arrows)."""
+    (w, _), _ = cv2.getTextSize(LONG_LINE, FONT, 0.6, 1)
+    img = np.full((90, w + 60, 3), 255, np.uint8)
+    lines = [put(img, LONG_LINE, 30, 30)]
+    cv2.imwrite(path, img)
+    return lines

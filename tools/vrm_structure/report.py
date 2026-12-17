@@ -9,9 +9,25 @@ import numpy as np
 from . import detect, layers
 from . import tables as tables_mod
 
+# How many characters of a box or line text the sections of the report show; the rest is repeated in full in the
+# FULL TEXT section at the end (so the structure stays easy to read and no word of the OCR is lost).
+TREE_CLIP = 60
+BOX_CLIP = 90
+LINE_CLIP = 110
+FULL_TEXT_MAX_CHARS = (
+    4000  # the FULL TEXT section stops here; what is left out is counted in a note
+)
+FULL_TEXT_ENTRY_MAX = (
+    1200  # one single box or line is cut at this length even in the FULL TEXT section
+)
 
-def clip(t, n=60):
-    t = " ".join(t.split())
+
+def norm(t):
+    return " ".join(t.split())
+
+
+def clip(t, n=TREE_CLIP):
+    t = norm(t)
     return t if len(t) <= n else t[: n - 1] + "…"
 
 
@@ -188,7 +204,8 @@ def table_text(t):
     return "\n".join(rows)
 
 
-def tree_lines(boxes, edges, skip_ids):
+def tree_lines(boxes, edges, skip_ids, limits=None):
+    """The outline of the arrow connections; ``limits`` (id -> characters shown) collects what the outline shortened."""
     byid = {b["id"]: b for b in boxes}
     kids, has_parent = {}, set()
     for a, b in edges:
@@ -201,7 +218,9 @@ def tree_lines(boxes, edges, skip_ids):
 
     def rec(i, depth):
         b = byid[i]
-        label = clip(b["text"]) or "(no text)"
+        label = clip(b["text"], TREE_CLIP) or "(no text)"
+        if limits is not None:
+            limits[i] = min(limits.get(i, TREE_CLIP), TREE_CLIP)
         mark = " (again)" if i in seen else ""
         lines.append("  " * depth + f'- [{i}] "{label}"{mark}')
         if i in seen:
@@ -257,6 +276,8 @@ def render(info):
     W, H = info["size"]
     cell_ids = {c["box"]["id"] for t in info["tables"] for c in t["cells"]}
     col_ids = {m for c in info["columns"] for m in c["members"]}
+    # what the sections shortened: box id -> characters of its text shown; free lines
+    limits, long_lines = {}, []
     out = [
         f"IMAGE STRUCTURE (found by pixel analysis, not by a language model; image {W}x{H} px, x to the right, y downward)"
     ]
@@ -273,7 +294,7 @@ def render(info):
     if edges:
         out.append("")
         out.append("CONNECTIONS (arrows run parent -> child; indentation = depth):")
-        out += tree_lines(boxes, edges, cell_ids)
+        out += tree_lines(boxes, edges, cell_ids, limits)
         out.append("(boxes not in this tree are listed below only if they carry text)")
     for t in info["tables"]:
         out.append("")
@@ -288,8 +309,9 @@ def render(info):
         out.append(f"COLUMN {i} (a vertical sequence, read top to bottom; {how}):")
         for j, m in enumerate(c["members"]):
             b = byid[m]
+            limits[m] = min(limits.get(m, BOX_CLIP), BOX_CLIP)
             out.append(
-                f"  {j + 1}. [{m}] \"{clip(b['text'], 90)}\""
+                f"  {j + 1}. [{m}] \"{clip(b['text'], BOX_CLIP)}\""
                 + (
                     "  (column title; filled "
                     + layers.color_name(b["fill"][::-1])
@@ -313,8 +335,9 @@ def render(info):
         out.append("")
         out.append("OTHER TEXT BOXES:")
         for b in loose:
+            limits[b["id"]] = min(limits.get(b["id"], BOX_CLIP), BOX_CLIP)
             out.append(
-                f"  [{b['id']}] x{b['bbox'][0]}-{b['bbox'][2]} y{b['bbox'][1]}-{b['bbox'][3]} \"{clip(b['text'], 90)}\""
+                f"  [{b['id']}] x{b['bbox'][0]}-{b['bbox'][2]} y{b['bbox'][1]}-{b['bbox'][3]} \"{clip(b['text'], BOX_CLIP)}\""
             )
     for f in info["figures"]:
         out.append("")
@@ -352,10 +375,43 @@ def render(info):
             else "TEXT LINES (no boxes, tables or arrows were found; each line with its position, reading order):"
         )
         for l in free:
-            out.append(
-                f"  x{int(l['x0'])}-{int(l['x1'])} y{int(l['y0'])}-{int(l['y1'])} \"{clip(layers.styled_text(l), 110)}\""
-            )
+            where = f"x{int(l['x0'])}-{int(l['x1'])} y{int(l['y0'])}-{int(l['y1'])}"
+            text = layers.styled_text(l)
+            if len(norm(text)) > LINE_CLIP:
+                long_lines.append((where, text))
+            out.append(f'  {where} "{clip(text, LINE_CLIP)}"')
+    out += full_text_lines(boxes, limits, long_lines)
     return "\n".join(out)
+
+
+def full_text_lines(boxes, limits, long_lines):
+    """The FULL TEXT section: every box text and free line that a section above shortened, in full (last, so a cut at
+    the end of the report takes it first). Nothing is added when nothing was shortened.
+    """
+    entries = []
+    for b in boxes:
+        limit = limits.get(b["id"])
+        if limit is not None and len(norm(b["text"])) > limit:
+            entries.append(f"  [{b['id']}] \"{clip(b['text'], FULL_TEXT_ENTRY_MAX)}\"")
+    for where, text in long_lines:
+        entries.append(f'  {where} "{clip(text, FULL_TEXT_ENTRY_MAX)}"')
+    if not entries:
+        return []
+    out = [
+        "",
+        "FULL TEXT (the OCR text of the boxes and lines whose text is shortened above; [bN] is the box with that id; "
+        "keep these words unless they are clearly garbled):",
+    ]
+    used = 0
+    for n, entry in enumerate(entries):
+        if used + len(entry) > FULL_TEXT_MAX_CHARS and n:
+            out.append(
+                f"  (… {len(entries) - n} more shortened texts are not repeated here)"
+            )
+            break
+        out.append(entry)
+        used += len(entry) + 1
+    return out
 
 
 if __name__ == "__main__":

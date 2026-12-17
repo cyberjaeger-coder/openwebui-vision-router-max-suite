@@ -44,7 +44,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 # OpenCV refuses pictures above this many pixels (read when OpenCV first decodes something)
 os.environ.setdefault("OPENCV_IO_MAX_IMAGE_PIXELS", str(100_000_000))
 
-from . import engine, store  # noqa: E402
+from . import REPORT_FORMAT, engine, store  # noqa: E402
 
 log = logging.getLogger("vrm_structure")
 
@@ -272,7 +272,7 @@ def _cache_key(mod: Any, raw: bytes, valves: Any, question: str) -> str:
     ).hexdigest()[:12]
     qh = hashlib.sha256(" ".join(question.lower().split()).encode()).hexdigest()[:12]
     ih = hashlib.sha256(raw).hexdigest()[:40]
-    return f"{getattr(mod, '_CACHE_FORMAT', '?')}|{engine.version()}|{ih}|{qh}|{sh}"
+    return f"{getattr(mod, '_CACHE_FORMAT', '?')}|{engine.version()}|r{REPORT_FORMAT}|{ih}|{qh}|{sh}"
 
 
 def run_v1(
