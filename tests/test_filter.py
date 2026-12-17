@@ -125,7 +125,7 @@ class FakeOllama:
     def __init__(self):
         self.calls = []
         # ok | http500 | http400 | thinking_eats_budget | always_empty | empty_stop |
-        # always_cut | cut | reject_think | crop_http400 (only the cut-out calls fail)
+        # always_cut | cut | reject_think | crop_http400 (only the cut-out calls fail) | long_look
         self.mode = "ok"
         # like the SAMPO gateway (aiohttp default): refuse request bodies above this many bytes
         self.max_body = None
@@ -208,6 +208,11 @@ class FakeOllama:
                     text = "OCR:\nTEST 4821"
                 elif "cut-out of ONE drawing" in prompt:
                     text = f"A tooth with a clasp [crop:{t}]."
+                # the look_at_image tool; long_look: an answer far above look_max_chars
+                elif "eyes of a text-only assistant" in prompt:
+                    text = f"LOOK-ANSWER [look:{t}]"
+                    if outer.mode == "long_look":
+                        text += " filler" * 1000
                 else:
                     text = good_analysis(t)
                 data = json.dumps(
@@ -1283,6 +1288,8 @@ class FakeVisionService:
         )
         self.stall_s = 3.0
         self.delay = 0.0  # seconds the pixel analysis (/analyze) takes
+        # the first line of the pixel report (the real one names the picture size that all its positions refer to)
+        self.report_head = "IMAGE STRUCTURE (found by pixel analysis)"
         self.health = {
             "ok": True,
             "service": "vrm-vision",
@@ -1322,6 +1329,7 @@ class FakeVisionService:
                         "t": time.monotonic(),
                         "path": self.path,
                         "tag": tag(req["image_b64"]),
+                        "image_b64": req["image_b64"],
                         "crops": req.get("crops"),
                     }
                 )
@@ -1345,7 +1353,7 @@ class FakeVisionService:
                 self.reply(
                     200,
                     {
-                        "report": f"IMAGE STRUCTURE (found by pixel analysis)\n{REPORT_MARK}\n"
+                        "report": f"{outer.report_head}\n{REPORT_MARK}\n"
                         'FIGURE f1 at x1-9 y1-9\n  - block arrow labelled "K"',
                         "figures": figures,
                         "n_figures": 2,
@@ -1411,6 +1419,7 @@ class FakeVisionService:
         self.mode = "ok"
         self.analyze_mode = "ok"
         self.delay = 0.0
+        self.report_head = "IMAGE STRUCTURE (found by pixel analysis)"
         self.health["service"] = "vrm-vision"
         self.health["protocol"] = 1
         self.health["features"] = ["structure"]
