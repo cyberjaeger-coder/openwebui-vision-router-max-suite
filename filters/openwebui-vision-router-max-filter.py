@@ -2,7 +2,7 @@
 title: Vision Router MAX - Filter (Ollama side-call + Multi-Image Strategy + Quality Gate + Retry + Verifier + Clarify) [stdlib]
 author: cyberjaeger
 credits: iamg30, open-webui, atgehrhardt (base), ChatGPT (OpenAI)
-version: 0.5.2
+version: 0.6.0
 required_open_webui_version: 0.3.8
 """
 
@@ -151,6 +151,23 @@ def _shared_notes() -> Dict[str, Dict[str, Any]]:
     if not hasattr(holder, "notes"):  # holder made by an older version of this file
         holder.notes = {}
     return holder.notes
+
+
+# The optional Vision Service (tools/vrm_structure, set up by its install.sh) listens here. The valve
+# `vision_service_url` = "auto" (the default) looks for it at this address by itself.
+_SERVICE_DEFAULT_URL = "http://127.0.0.1:8791"
+_SERVICE_OFF_WORDS = ("", "off", "none", "false", "no", "0", "disabled")
+_SERVICE_PROBE_EVERY_S = (
+    60  # 'auto': how long "nothing there" is remembered before the next look
+)
+_SERVICE_RECHECK_S = (
+    600  # a service that answered is asked for its /health again after this long
+)
+_SERVICE_PROTOCOL = (
+    2  # what this file speaks: 1 = structure facts only, 2 = also the whole analysis
+)
+# Set by the service itself when it loads this file as its engine: pixel analysis is then a function call.
+_LOCAL_STRUCTURE: Optional[Callable[[bytes, int], Dict[str, Any]]] = None
 
 
 class Filter:
@@ -476,6 +493,53 @@ class Filter:
         )
         verifier_fail_on_high_risk: bool = Field(
             default=True, description="If hallucination risk is HIGH, treat as FAIL."
+        )
+
+        # --- Vision Service (all-in-one: pixel analysis, cut-outs, vision calls, stored analyses; nothing to configure) ---
+        vision_service_url: str = Field(
+            default="auto",
+            description=(
+                "auto (default) = look for the Vision Service at http://127.0.0.1:8791 by itself. When it is there it does "
+                "the whole analysis of each image (text and structure detection, cut-out drawings, the vision model calls, "
+                "a store of analyses that survives restarts); when it is not installed nothing changes and nothing is "
+                "reported: this filter does the analysis itself. 'off' (or empty) = never use it. A web address (for "
+                "example http://192.168.1.5:8791) = always use that service and report it when it fails. Not used in "
+                "'block' mode."
+            ),
+        )
+        vision_service_timeout_s: int = Field(
+            default=900,
+            description=(
+                "How long to wait for the Vision Service when it analyses one image (it may queue behind other images). "
+                "After that the image is reported as not analysed."
+            ),
+        )
+        structure_timeout_s: int = Field(
+            default=60,
+            description="Timeout of one pixel-analysis call (when this filter does the analysis itself), in seconds.",
+        )
+        structure_max_crops: int = Field(
+            default=3,
+            description=(
+                "Most cut-out drawings per image that the vision model looks at (0 = report only, no extra vision calls). "
+                "Each one is one more vision call."
+            ),
+        )
+        structure_max_chars: int = Field(
+            default=12000,
+            description="Longest structure report (characters) injected for one image; longer ones are cut with a note.",
+        )
+        structure_crop_prompt: str = Field(
+            default=(
+                "This is a cut-out of ONE drawing from a larger figure (a textbook diagram, a table, a technical sheet).\n"
+                "Say what the drawing depicts: the objects or parts you can see, how they are placed relative to each other, "
+                "and any text you can read in it.\n"
+                "Exact facts about arrows, their colours and directions, and about vertical lines are given under EXTRA CONTEXT; "
+                "they come from pixel analysis. Do not restate them and do not contradict them.\n"
+                "Do not guess: write 'cannot tell' where you are not sure.\n"
+                "Answer in at most 6 short lines of plain text."
+            ),
+            description="Prompt for the vision model when it looks at one cut-out drawing.",
         )
 
         main_model_instruction: str = Field(
@@ -1267,6 +1331,356 @@ class Filter:
             text = text.rstrip() + _TRUNCATED_NOTE
         return text
 
+    # ---------- optional Vision Service (pixel analysis, and the whole analysis, in another process) ----------
+    def _service_setting(self) -> Tuple[str, bool]:
+        """What the valve asks for. -> (base_url, explicit). base_url '' means switched off.
+
+        'auto' (the default) is the default address, looked for by itself; any other text is the address.
+        Inside the service itself (it loads this file as its engine) the answer is always 'local'.
+        """
+        if _LOCAL_STRUCTURE is not None:
+            return "local", True
+        raw = (self.valves.vision_service_url or "").strip()
+        if raw.lower() in _SERVICE_OFF_WORDS:
+            return "", False
+        if raw.lower() == "auto":
+            return _SERVICE_DEFAULT_URL, False
+        return raw.rstrip("/"), True
+
+    @staticmethod
+    def _service_state(base: str) -> Dict[str, Any]:
+        """What this process has learned about the service at ``base`` (memory only): info, info_at, miss_at."""
+        return _shared_notes().setdefault(f"service|{base}", {})
+
+    def _structure_expected(self) -> bool:
+        """True when analyses should carry structure data: an explicit address, or an 'auto' service that has answered."""
+        base, explicit = self._service_setting()
+        return bool(base) and (
+            explicit or self._service_state(base).get("info") is not None
+        )
+
+    async def _service_probe(self, base: str) -> Optional[Dict[str, Any]]:
+        """GET <base>/health. The answer when it says that this is the Vision Service, else None."""
+        req = urllib.request.Request(base + "/health", method="GET")
+        try:
+            data = json.loads(await asyncio.to_thread(self._urlopen_text, req, 2))
+        except (
+            Exception
+        ):  # nothing listens, not JSON, timed out: it is simply not there
+            return None
+        if (
+            isinstance(data, dict)
+            and data.get("ok") is True
+            and data.get("service") == "vrm-vision"
+        ):
+            return data
+        return None
+
+    async def _service_info(
+        self, base: str, explicit: bool
+    ) -> Optional[Dict[str, Any]]:
+        """What the service at ``base`` says about itself (its /health answer), or None when nothing answers.
+
+        Remembered per process: an answer is trusted for _SERVICE_RECHECK_S ("it may have been upgraded since"),
+        "nothing there" for _SERVICE_PROBE_EVERY_S. A service that answered once is never forgotten again, so a
+        service that stops answering is reported by the calls that fail, not silently dropped.
+        """
+        if base == "local":
+            return {
+                "ok": True,
+                "service": "vrm-vision",
+                "protocol": _SERVICE_PROTOCOL,
+                "features": ["structure"],
+            }
+        state = self._service_state(base)
+        now = time.time()
+        info = state.get("info")
+        if (
+            info is not None
+            and now - float(state.get("info_at", 0.0)) < _SERVICE_RECHECK_S
+        ):
+            return info
+        miss_at = state.get("miss_at")
+        if (
+            info is None
+            and miss_at is not None
+            and now - float(miss_at) < _SERVICE_PROBE_EVERY_S
+        ):
+            return None
+        fresh = await self._service_probe(base)
+        if fresh is not None:
+            if info is None:
+                log.info(
+                    "vision-router: vision service found at %s (protocol %s)",
+                    (
+                        "the default address (auto)"
+                        if not explicit
+                        else "the configured address"
+                    ),
+                    fresh.get("protocol"),
+                )
+            state.update(info=fresh, info_at=now)
+            state.pop("miss_at", None)
+            return fresh
+        if (
+            info is not None
+        ):  # it answered before: keep what is known, the calls will report the failure
+            state["info_at"] = now
+            return info
+        state["miss_at"] = now
+        if explicit:
+            log.warning(
+                "vision-router: the vision service at the configured address does not answer"
+            )
+        else:
+            log.info(
+                "vision-router: no vision service at the default address (auto); working without it, "
+                "looking again in %ds",
+                _SERVICE_PROBE_EVERY_S,
+            )
+        return None
+
+    async def _service_plan(self) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """-> (base_url, what_it_says). base_url '' = do not use a service (off, or 'auto' and none there).
+
+        An explicit address with no answer is returned with ``None`` for the info: the calls are then tried
+        and their failure is reported.
+        """
+        base, explicit = self._service_setting()
+        if not base:
+            return "", None
+        info = await self._service_info(base, explicit)
+        if info is None and not explicit:
+            return "", None
+        return base, info
+
+    async def _call_structure_service(self, base: str, img_b64: str) -> Dict[str, Any]:
+        """Pixel analysis of one image: POST /analyze to the service at ``base`` (or a direct call inside the service).
+
+        -> {"ok": True, "report": ..., "figures": [...], "n_figures": N, "ms": N} or {"ok": False, "error": "..."}
+        """
+        started = time.time()
+        crops = max(0, int(self.valves.structure_max_crops))
+        timeout_s = max(1, int(self.valves.structure_timeout_s))
+        norm = self._normalize_base64(img_b64)
+
+        def post() -> Dict[str, Any]:
+            if base == "local" and _LOCAL_STRUCTURE is not None:
+                return _LOCAL_STRUCTURE(base64.b64decode(norm), crops)
+            req = urllib.request.Request(
+                base + "/analyze",
+                data=json.dumps({"image_b64": norm, "crops": crops}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            return json.loads(self._urlopen_text(req, timeout_s))
+
+        try:
+            data = await asyncio.to_thread(post)
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                body = json.loads(e.read().decode("utf-8", errors="replace"))
+                detail = str(body.get("error") or "")[:120]
+            except Exception:
+                pass
+            return {
+                "ok": False,
+                "error": f"HTTP {e.code}" + (f" ({detail})" if detail else ""),
+            }
+        except (
+            Exception
+        ) as e:  # refused, timed out, not JSON ...: reported to the model, never swallowed
+            return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:120]}"}
+        if not isinstance(data, dict):
+            return {
+                "ok": False,
+                "error": "the structure service returned something that is not a report",
+            }
+        if not str(data.get("report") or "").strip():
+            return {
+                "ok": False,
+                "error": "the structure service returned an empty report",
+            }
+        return {**data, "ok": True, "ms": int((time.time() - started) * 1000)}
+
+    async def _delegate_analysis(
+        self,
+        base: str,
+        user_message: dict,
+        img_b64: str,
+        label: str,
+        st: Callable[..., Awaitable[None]],
+    ) -> Optional[Dict[str, Any]]:
+        """Let the Vision Service do the whole analysis of this image. -> the analysis block, or None.
+
+        None means "do it here instead": the service could not be reached, refused, or answered garbage.
+        A service that was reached but took too long is not retried here (that would put the same load on the
+        vision backend twice): its block says that the image was not analysed.
+        """
+        secret_words = ("key", "token", "secret", "password")
+        valves = {
+            k: v
+            for k, v in self.valves.model_dump().items()
+            if not any(
+                w in k.lower() for w in secret_words
+            )  # never leaves this process
+        }
+        payload = json.dumps(
+            {
+                "image_b64": self._normalize_base64(img_b64),
+                "question": self._get_user_text_only(user_message),
+                "valves": valves,
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            base + "/v1/analyze",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        timeout_s = max(1, int(self.valves.vision_service_timeout_s))
+        loop = asyncio.get_running_loop()
+        lines: "asyncio.Queue[Optional[Dict[str, Any]]]" = asyncio.Queue()
+
+        def put(item: Optional[Dict[str, Any]]) -> None:
+            loop.call_soon_threadsafe(lines.put_nowait, item)
+
+        def pump() -> None:  # worker thread: one JSON object per line, as they arrive
+            try:
+                with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                    for raw in resp:
+                        raw = raw.strip()
+                        if raw:
+                            put(json.loads(raw.decode("utf-8")))
+            except urllib.error.HTTPError as e:
+                put({"_failed": f"HTTP {e.code}"})
+            except TimeoutError:
+                put({"_timeout": True})
+            except Exception as e:
+                put({"_failed": type(e).__name__})
+            finally:
+                put(None)
+
+        pump_job = asyncio.create_task(asyncio.to_thread(pump))
+        block: Optional[Dict[str, Any]] = None
+        stored, service_ms = False, "?"
+        failed, timed_out, service_error = "", False, ""
+        while True:
+            item = await lines.get()
+            if item is None:
+                break
+            if "status" in item:
+                await st(f"{label}{item['status']}", done=False)
+            elif isinstance(item.get("block"), dict):
+                block = item["block"]
+                stored, service_ms = bool(item.get("cached")), item.get("ms", "?")
+            elif "error" in item:
+                service_error = str(item["error"])[:160]
+            elif item.get("_timeout"):
+                timed_out = True
+            elif "_failed" in item:
+                failed = str(item["_failed"])
+        await pump_job
+        if timed_out:
+            log.warning("vision-router: vision service timed out after %ds", timeout_s)
+            return self._vision_error_block(
+                f"VISION ERROR: the vision service did not finish within {timeout_s} s (it may be busy)."
+            )
+        if block is not None and str(block.get("vision_text") or "").strip():
+            log.info(
+                "vision-router: vision service analysed an image (stored=%s, ms=%s)",
+                stored,
+                service_ms,
+            )
+            return block
+        log.warning(
+            "vision-router: vision service could not be used (%s); analysing here",
+            failed or service_error or "no analysis in its answer",
+        )
+        return None
+
+    async def _structure_finish(
+        self,
+        res: Dict[str, Any],
+        user_message: dict,
+        timeout_img: int,
+        label: str,
+        st: Callable[..., Awaitable[None]],
+    ) -> Tuple[str, str, bool]:
+        """Report from the structure service plus the vision model's look at each cut-out drawing. -> (text, error, partial)
+
+        ``res`` is what _call_structure_service returned (that call ran while the vision model worked on the whole
+        image). ``error`` is set when the service could not be used (``text`` is then empty); ``partial`` is True
+        when the report is there but the vision model failed on at least one cut-out. Neither case is cached.
+        """
+        started = time.time()
+        if not res.get("ok"):
+            log.warning(
+                "vision-router: structure service failed (%s)", res.get("error")
+            )
+            return "", str(res.get("error") or "unknown error"), False
+        report = str(res["report"]).strip()
+        figures = [
+            f
+            for f in (res.get("figures") or [])
+            if isinstance(f, dict) and f.get("png_b64")
+        ][: max(0, int(self.valves.structure_max_crops))]
+        looked: List[str] = []
+        failed = 0
+        for i, fig in enumerate(figures, start=1):
+            fid = str(fig.get("id") or f"f{i}")
+            await st(
+                f"{label}Looking at drawing {fid} ({i}/{len(figures)})…", done=False
+            )
+            desc = await self._call_vision_ollama(
+                user_message,
+                prompt_override=self.valves.structure_crop_prompt,
+                extra_context=str(fig.get("facts") or "").strip()
+                or "no arrows or vertical lines were found in this cut-out",
+                images_override=[fig["png_b64"]],
+                timeout_override_s=timeout_img,
+            )
+            if (desc or "").startswith("VISION ERROR"):
+                failed += 1
+                desc = (
+                    "the vision model could not look at this cut-out ("
+                    + " ".join(desc.split())[:160]
+                    + ")"
+                )
+            looked.append(f"{fid}: {desc.strip()}")
+        text = (
+            "IMAGE STRUCTURE NOTE: where the vision description disagrees with the structure report below "
+            "about positions, connections, table cells, arrows or lines, trust the structure report.\n"
+            + report
+        )
+        if looked:
+            text += (
+                "\n\nPICTURE DESCRIPTIONS (the vision model looking at each cut-out drawing alone; arrow directions, "
+                "colours and line styles come from the report above, not from these):\n"
+                + "\n".join(looked)
+            )
+        text = self._trim(text, int(self.valves.structure_max_chars))
+        log.info(
+            "vision-router: structure ok figures=%s crops_looked_at=%d crops_failed=%d ms=%d",
+            res.get("n_figures"),
+            len(figures),
+            failed,
+            int(res.get("ms") or 0) + int((time.time() - started) * 1000),
+        )
+        return text, "", failed > 0
+
+    @staticmethod
+    def _fmt_structure(b: Dict[str, Any]) -> str:
+        """The structure part of an analysis block ('' when the structure service is off or was not used)."""
+        if b.get("structure_error"):
+            return (
+                f"IMAGE STRUCTURE ANALYSIS FAILED ({b['structure_error']}). The vision description above has NOT "
+                "been checked against pixel analysis: do not rely on it for positions, arrow directions, merged "
+                "table cells or which drawing belongs to which table row; say so if the answer depends on them."
+            )
+        return str(b.get("structure_text") or "")
+
     # ---------- verifier parsing (hard) ----------
     def _parse_verifier(self, txt: str) -> Tuple[bool, str, str]:
         if not txt:
@@ -1398,6 +1812,31 @@ class Filter:
             else self.valves.vision_timeout_s
         )
 
+        # The Vision Service (when installed) does everything: the pixel analysis, the cut-out drawings, the vision
+        # model calls and the stored analyses. Without it, or when it cannot be used, this function does the work.
+        service_base, service_info = await self._service_plan()
+        features = set((service_info or {}).get("features") or [])
+        if (
+            service_base
+            and _LOCAL_STRUCTURE is None
+            and "analyze" in features
+            and int((service_info or {}).get("protocol") or 0) >= 2
+        ):
+            await st(f"{label}Vision service…", done=False)
+            delegated = await self._delegate_analysis(
+                service_base, user_message, img_b64, label, st
+            )
+            if delegated is not None:
+                return delegated
+
+        # The pixel analysis of the same picture (CPU work in the service) runs while the vision model looks at
+        # the whole image, so it adds no waiting time.
+        structure_job: Optional["asyncio.Task[Dict[str, Any]]"] = None
+        if service_base and (service_info is None or "structure" in features):
+            structure_job = asyncio.create_task(
+                self._call_structure_service(service_base, img_b64)
+            )
+
         await st(f"{label}Vision pass #1…", done=False)
         vision_text = await self._call_vision_ollama(
             user_message,
@@ -1407,21 +1846,10 @@ class Filter:
 
         # Backend failure: do not burn more passes on it, flag it clearly instead
         if (vision_text or "").startswith("VISION ERROR"):
+            if structure_job is not None:
+                structure_job.cancel()
             await st(f"{label}Vision backend error.", done=False)
-            return {
-                "vision_text": vision_text,
-                "score": 0,
-                "reasons": ["vision_error"],
-                "ocr_attach": "",
-                "verifier_text": "",
-                "verifier_ok": False,
-                "verifier_reason": "skipped_vision_error",
-                "verifier_risk": "UNKNOWN",
-                "gate_tripped": True,
-                "verifier_missing": [],
-                "ocr_present": False,
-                "vision_error": True,
-            }
+            return self._vision_error_block(vision_text)
 
         score, reasons = (100, ["quality_gate_disabled"])
         if self.valves.enable_quality_gate:
@@ -1501,8 +1929,22 @@ class Filter:
         base_ocr = self._extract_section(vision_text, "OCR")
         ocr_present = bool((base_ocr or "").strip()) or bool((ocr_attach or "").strip())
 
+        # optional: exact facts from pixel analysis, and a look at each cut-out drawing
+        structure_text, structure_error, structure_partial = "", "", False
+        if structure_job is not None:
+            if not structure_job.done():
+                await st(f"{label}Structure analysis…", done=False)
+            (
+                structure_text,
+                structure_error,
+                structure_partial,
+            ) = await self._structure_finish(
+                await structure_job, user_message, timeout_img, label, st
+            )
+
         await st(
-            f"{label}Done. score={score}, verifier={verifier_reason}, risk={verifier_risk}",
+            f"{label}Done. score={score}, verifier={verifier_reason}, risk={verifier_risk}"
+            + (", structure FAILED" if structure_error else ""),
             done=False,
         )
 
@@ -1518,7 +1960,37 @@ class Filter:
             "gate_tripped": gate_tripped,
             "verifier_missing": verifier_missing,
             "ocr_present": ocr_present,
+            "structure_text": structure_text,
+            "structure_error": structure_error,
+            "structure_partial": structure_partial,
         }
+
+    @staticmethod
+    def _vision_error_block(vision_text: str) -> Dict[str, Any]:
+        """The analysis block of an image that could not be analysed (the text says why)."""
+        return {
+            "vision_text": vision_text,
+            "score": 0,
+            "reasons": ["vision_error"],
+            "ocr_attach": "",
+            "verifier_text": "",
+            "verifier_ok": False,
+            "verifier_reason": "skipped_vision_error",
+            "verifier_risk": "UNKNOWN",
+            "gate_tripped": True,
+            "verifier_missing": [],
+            "ocr_present": False,
+            "vision_error": True,
+        }
+
+    @staticmethod
+    def _block_cacheable(block: Dict[str, Any]) -> bool:
+        """An analysis may be stored only when it is complete: failures are reported, never stored."""
+        return bool(str(block.get("vision_text") or "").strip()) and not (
+            block.get("vision_error")
+            or block.get("structure_error")
+            or block.get("structure_partial")
+        )
 
     @staticmethod
     def _ocr_attach_text(ocr_only: Optional[str]) -> str:
@@ -1664,10 +2136,17 @@ class Filter:
         if not str((ent.get("block") or {}).get("vision_text") or "").strip():
             self._CACHE.pop(key, None)  # never serve an empty analysis
             return None
+        if (
+            self._structure_expected()
+            and not str((ent.get("block") or {}).get("structure_text") or "").strip()
+        ):
+            return None  # the structure service is in use now, but this analysis was made without it
         self._CACHE.move_to_end(key)
         return ent["block"]
 
     def _cache_put(self, key: str, block: Dict[str, Any], qk: str = "") -> None:
+        if block.get("structure_error") or block.get("structure_partial"):
+            return  # a failed (or partly failed) structure analysis is reported, never stored
         cap = int(getattr(self.valves, "cache_max_entries", 0) or 0)
         if cap <= 0:
             return
@@ -1731,6 +2210,9 @@ class Filter:
                 f"\n\nVERIFIER RESULT ({b.get('verifier_reason')}, risk={b.get('verifier_risk')}):\n"
                 f"{b.get('verifier_text','')}"
             )
+        structure = self._fmt_structure(b)
+        if structure:
+            chunk += f"\n\n{structure}"
         return chunk
 
     # ---------- newest user message ----------
@@ -1870,6 +2352,9 @@ class Filter:
                         f"\nVERIFIER RESULT ({b.get('verifier_reason')}, risk={b.get('verifier_risk')}):\n"
                         f"{b.get('verifier_text','')}\n"
                     )
+                structure = self._fmt_structure(b)
+                if structure:
+                    text += f"\n{structure}\n"
             res["core"] = f"{instr}{extra}\n\n{text}"
             res["status"] = "Vision injected. Continuing with main model."
             return res
@@ -2068,7 +2553,13 @@ class Filter:
             )
             if b.get("ocr_attach"):
                 txt += f"\n{b['ocr_attach']}"
-            res["entries"].append(self._trim(txt, budget))
+            txt = self._trim(txt, budget)
+            structure = self._fmt_structure(
+                b
+            )  # has its own limit (structure_max_chars)
+            if structure:
+                txt += f"\n\n{structure}"
+            res["entries"].append(txt)
             res["first_text"] = b.get("vision_text", "")
             res["first_ocr"] = b.get("ocr_attach", "")
         return res

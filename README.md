@@ -30,6 +30,10 @@ This suite improves reliability for image+text chats by preferring **accuracy an
 - **Optional OCR-only pass** when the user is clearly asking “what does it say?” and OCR is missing
 - **Optional verifier pass** for grounding / hallucination risk estimation
 - **Clear “ask questions instead of hallucinating” behavior** when evidence is insufficient
+- **Exact facts from diagrams, tables and drawings** (optional [Vision Service](#4-vision-service-optional)):
+  text with positions, boxes and the arrows between them, table cells with merged rows, process columns, arrow
+  colours and directions are *measured* by pixel analysis instead of guessed; the vision model is used for what a
+  drawing means. The filter finds the service by itself; without it nothing changes
 - Optional follow-up pipes for:
   - **Vision Follow-up** (targeted missing-details query)
   - **Graph/Diagram extraction** (nodes/edges/labels/legend with minimal interpretation)
@@ -68,6 +72,41 @@ This suite improves reliability for image+text chats by preferring **accuracy an
 - When the image is a diagram/flowchart/graph, this pipe requests **structure extraction**
   (nodes, edges, labels, legend) with minimal interpretation.
 - Appends a `GRAPH_FOLLOWUP_RESULT` message into the chat.
+
+### 4) Vision Service (optional)
+A small local web service (Python standard library server, `127.0.0.1:8791`, installed by one command: see
+[Installation](#4-install-the-vision-service-optional)) that does the heavy part of the image analysis next to Open WebUI.
+A vision language model reads *what a picture means* well, but on diagrams and tables it is unreliable about *where
+things are and how they connect*: which arrow points where, which cell is merged, which drawing sits beside which row.
+The service finds those facts with classical image analysis and OCR, in layers:
+
+| Layer | What it finds | How |
+|---|---|---|
+| 1. Text with positions | every text line and word with box and colour | PP-OCRv5 (Latin, Polish included) via RapidOCR and ONNX Runtime, CPU |
+| 2. Structure | boxes and their text, arrow-anchored connections, tables with merged cells, process columns | colour and outline segmentation, skeleton line ends, grid reconstruction |
+| 3. Objects | labelled block arrows (letter, colour, direction), solid or dashed vertical lines and which arrow touches which, picture regions cut out as crops | flat-colour components, silhouette width profile, glyph OCR |
+| 4. Meaning | what each cut-out drawing depicts, the whole image | **the vision model** (MiniCPM-V in the tested setup), as before |
+
+What the filter does with it:
+- The measured report goes to the text model under its own header, with the instruction to trust it over the vision
+  model on positions, connections, table cells, arrows and lines. The `SUMMARY / DETAILS / OCR / UNCERTAINTY` headers
+  of the vision analysis stay as they were.
+- Up to `structure_max_crops` cut-out drawings per image go to the vision model one by one ("what does this drawing
+  depict"), with the measured directions and line styles given as facts it must not contradict.
+- The service can also run the whole analysis (the filter file is its engine: prompts, quality gate, retries and the
+  "never store an error" rules exist once), queue images one at a time, and keep finished analyses in a SQLite file
+  for 30 days, so a restart of Open WebUI or of the service forgets nothing.
+- **Nothing leaves your network.** The OCR models run locally. The service listens on `127.0.0.1` by default and, while
+  it does, answers only requests addressed to a loopback name. At run time it calls out only to the vision backend that
+  the filter's valves name: the same calls the filter made itself before.
+- **Without the service nothing changes.** The filter looks for it by itself (`vision_service_url = auto`), once a
+  minute at most, and works as in 0.5.x when it is not there.
+
+How well it works, measured 2026-12-16 and -17 (the details and caveats are in
+[`tools/vrm_structure/README.md`](tools/vrm_structure/README.md)):
+344 of 349 checkable facts (98.6 %) on 32 synthetic pictures nobody tuned on, and 77 of 77 on three real Polish
+dental diagrams that were used while building it (in-sample). "98 %" means the share of *checkable structural facts*
+on those sets, not "98 % of everything a human reads"; real scans and photos will score lower.
 
 ---
 
@@ -204,6 +243,50 @@ At minimum:
 
 Recommended VLM baseline: **openbmb MiniCPM** (see Compatibility section).
 
+### 4) Install the Vision Service (optional)
+Run this on the machine that runs Open WebUI (inside the container, if Open WebUI runs in one). The filter looks for
+the service at `http://127.0.0.1:8791`, so nothing has to be configured afterwards.
+
+```bash
+git clone https://github.com/cyberjaeger-coder/openwebui-vision-router-max-suite.git
+cd openwebui-vision-router-max-suite
+sudo ./install.sh --dry-run     # shows every step and changes nothing
+sudo ./install.sh               # installs, or updates; safe to run again
+```
+
+Without a clone, `curl -fsSL https://raw.githubusercontent.com/cyberjaeger-coder/openwebui-vision-router-max-suite/main/install.sh | sudo bash`
+downloads the source itself (`--ref` picks another branch or tag, `--from DIR` uses a checkout).
+
+What the installer does, in this order, and what it needs:
+- Checks the machine first: Linux, a free-space check (it wants 1.2 GB free), a RAM warning below 900 MB, Python 3.10 or
+  newer or [`uv`](https://docs.astral.sh/uv/). It refuses a folder that is not its own.
+- Builds a **private Python environment** with the analysis packages (about 550 MB; nothing is installed into the system
+  Python or into Open WebUI), fetches the OCR models (13 MB, SHA-256 verified), creates the account `vrm-vision` and
+  the folders below, writes the systemd unit `vrm-vision` and starts it.
+- **Tests the service** with a picture of its own (it must read the words) and, **if that fails, puts everything back**:
+  a failed update restores the previous version and leaves it running; a failed first installation removes the unit.
+- Needs internet access for PyPI and GitHub while it runs, not afterwards.
+
+| What | Where (default) |
+|---|---|
+| Program and private environment | `/opt/vrm-vision` |
+| Stored analyses (SQLite, mode 0600) | `/var/lib/vrm-vision` |
+| Settings (port, `VRM_*` variables), created once | `/etc/vrm-vision/vrm-vision.env` |
+| systemd unit | `/etc/systemd/system/vrm-vision.service` |
+
+`--no-systemd` installs under your own account and prints the command that starts the service; `--prefix`,
+`--state-dir`, `--port` and `--user` change the defaults. Remove it with `sudo ./install.sh --uninstall` (stored analyses
+stay; `--purge` removes them and the account as well). Check it with `curl http://127.0.0.1:8791/health` or by opening
+`http://127.0.0.1:8791/` on that machine. This repeats the installer's own test:
+
+```bash
+PYTHONPATH=/opt/vrm-vision/app VRM_OCR_MODELS=/opt/vrm-vision/models \
+  /opt/vrm-vision/venv/bin/python -m vrm_structure.selftest --url http://127.0.0.1:8791
+```
+
+Memory use, measured on the test pictures: about 35 MB right after the start, 0.4 to 0.65 GB resident once pictures have
+been analysed, a peak of about 750 MB on the heaviest test picture. Plan for 1 GB of free RAM.
+
 ---
 
 ## Valves added in 0.5.0
@@ -231,6 +314,32 @@ vision-router: model=<id> images=N current=N history=N cache_hits=N analyzed_now
 ```
 
 An image that has to be shrunk adds one more line with its sizes.
+
+## Valves added in 0.6.0
+
+| Valve | Default | Meaning |
+|---|---|---|
+| `vision_service_url` | `auto` | `auto`: look for the [Vision Service](#4-vision-service-optional) at `http://127.0.0.1:8791` (a `GET /health` at most once a minute while it is absent); use it when found, say nothing when not. `off` or empty: never use it. A web address, for example `http://192.168.1.5:8791`: always use that service and report it when it fails. Not used in `multi_image_strategy = block` |
+| `vision_service_timeout_s` | `900` | How long to wait for the service to analyse one image (it may queue behind other images). After that the image is reported as not analysed |
+| `structure_timeout_s` | `60` | Timeout of one pixel-analysis request, for an older service that only does the pixel analysis while this filter makes the vision calls |
+| `structure_max_crops` | `3` | Most cut-out drawings per image that the vision model looks at (one extra vision call each). `0` = report only, no extra calls |
+| `structure_max_chars` | `12000` | Longest pixel-analysis report injected for one image; longer ones are cut with a note |
+| `structure_crop_prompt` | *(built in)* | Prompt for the vision model when it looks at one cut-out drawing |
+
+How the filter and the service divide the work, depending on what it finds:
+
+| Found at the address | The filter |
+|---|---|
+| nothing, or `off` | does the whole analysis itself, exactly as in 0.5.x |
+| a service that only does pixel analysis (protocol 1) | does the vision calls itself and adds the pixel report; the two run side by side, so the report adds no waiting time |
+| a service with whole-image analysis (protocol 2, what `install.sh` installs) | hands the image over and takes the finished analysis, with its status lines (queue place, "analysing…") passed on; if the service fails at once, it falls back to analysing locally and logs a warning |
+
+A service that answered once is trusted for ten minutes at a time and is never "forgotten": if it fails later, the main
+model is told (`IMAGE STRUCTURE ANALYSIS FAILED (…)`, never silent) and that analysis is not stored. Valves whose names
+contain `key`, `token`, `secret` or `password` (for example `openwebui_api_key`) are never sent to the service.
+
+In addition to the 0.5.0 log line (counts only, as always) the filter writes one INFO line per service call and, while
+no service is found, one line per minute. Never content, file names or image data.
 
 ## Valves added in 0.5.2
 
@@ -329,7 +438,15 @@ Use this if you run small LLM/VLMs and want to avoid overload.
 - Every vision call costs time. With a CPU-only vision model a call can take tens of seconds; a follow-up with
   a new question therefore takes about as long as the first question. Use `reask_earlier_images = 0` if you
   prefer speed.
-- The analysis store is in memory only (see above).
+- The analysis store is in memory only (see above) unless the Vision Service is installed: it keeps finished analyses
+  in a file for 30 days (`VRM_CACHE=off` in its settings file keeps them in memory instead).
+- The pixel analysis measures what has a clear shape: boxes, tables with lines, arrows, labelled block arrows,
+  vertical lines, text. Not covered yet: leader lines and callouts of anatomy drawings (which label points at which
+  part), rotated pages, handwriting, tables without lines, white text on coloured pills, and user-interface
+  screenshots beyond text lines with their positions. What a drawing *depicts* still comes from the vision model,
+  which can be wrong about it. The measured scores (see above) come from clean synthetic pictures and from three real
+  diagrams used while building it; real scans and photos will score lower.
+- `multi_image_strategy = block` and the two follow-up pipes do not use the service.
 - Dense diagrams and tables are the hard case. Structure usually survives, but the exact wording of small text is
   limited by the size of the vision model: a small model misreads letters (accents, similar-looking words) and may
   invent words in crowded boxes. For exact quotes, compare against the original or use a larger vision model.
@@ -369,6 +486,27 @@ Use this if you run small LLM/VLMs and want to avoid overload.
   three times as long.
 - An answer ending in `[VISION OUTPUT TRUNCATED …]` hit the cap: raise `max_output_tokens`.
 
+### The Vision Service is installed but the log says `no vision service at the default address`
+- The filter looks for it at `http://127.0.0.1:8791`, **from the machine that runs Open WebUI**. Check from there:
+  `curl http://127.0.0.1:8791/health` must answer `"ok": true`. If Open WebUI runs in a container and the service
+  elsewhere, put the service's address into `vision_service_url`. The service has no login: start it on a
+  non-loopback address (`VRM_HOST` in its settings file) only on a network you trust.
+- `vision_service_url` must not be `off`. After the service starts, the filter finds it with the next request (it looks
+  at most once a minute).
+- `systemctl status vrm-vision` and `journalctl -u vrm-vision -n 50` show why it does not start. Running
+  `sudo ./install.sh` again reuses the environment it built, reinstalls the program and tests it.
+
+### `IMAGE STRUCTURE ANALYSIS FAILED (…)` appears in answers
+- The service answered before and does not now (stopped, restarted, out of memory, or it refused the picture: more than
+  100 megapixels, or more than 24 MiB). The main model is told, and the analysis is not stored, so sending the picture
+  again tries again. `http://127.0.0.1:8791/` shows the counters and `journalctl -u vrm-vision` the reason.
+
+### `install.sh` stops with “putting everything back” or “not enough free space”
+- It needs about 1.2 GB free where `--prefix` points (the environment alone is about 550 MB), internet access to PyPI
+  and GitHub, and Python 3.10 or newer or `uv`. When the self-test fails, the script prints the service's last log
+  lines, undoes what this run changed (a failed update starts the previous version again and says so) and keeps the files
+  it downloaded under its own folder, so that a second try is quick. `--dry-run` shows the steps without changing anything.
+
 ### “Follow-up answers are vague or say the details are missing”
 - Keep `reask_earlier_images` at 1 or higher so a new question is put to the vision model again, and check
   that the image was sent within the last `reask_window_turns` user messages.
@@ -398,6 +536,12 @@ and `pydantic`; a tiny fake Ollama server runs on `127.0.0.1`.
 python3 -m unittest discover -s tests -v
 ```
 
+That covers the filter, the Vision Service endpoints (with a fake vision model and a canned pixel analysis) and
+`install.sh` (the real script runs in a temporary folder with stand-ins for `systemctl`, `uv`, `useradd` and `curl`;
+nothing is downloaded or installed). The tests of the pixel analysis itself (`tests/test_structure.py`) draw their own
+pictures and need numpy, OpenCV and scikit-image: `pip install -r tools/vrm_structure/requirements.txt` (without them that
+file is skipped). `shellcheck -S style install.sh` and `black --check filters tests tools/vrm_structure` are clean.
+
 See [`CLAUDE.md`](CLAUDE.md) for the release checklist, design rules and the improvement backlog, and
 [`VERSIONING.md`](VERSIONING.md) for the version policy.
 
@@ -406,7 +550,9 @@ See [`CLAUDE.md`](CLAUDE.md) for the release checklist, design rules and the imp
 ```text
 filters/   openwebui-vision-router-max-filter.py
 pipes/     vision_followup_pipe.py, graph_followup_pipe.py
-tests/     test_filter.py
+tools/     vrm_structure/   the Vision Service and the pixel analysis behind it (its own README)
+install.sh                  installs, updates or removes the Vision Service
+tests/     test_filter.py, test_service.py, test_install.py, test_structure.py (+ structure_images.py)
 dist/      RELEASE_INFO.txt
 CHANGELOG.md  CLAUDE.md  LICENSE  NOTICE  README.md  VERSION  VERSIONING.md
 ```

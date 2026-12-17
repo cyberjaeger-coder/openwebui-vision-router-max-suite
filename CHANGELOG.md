@@ -3,21 +3,83 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 ### Added
-- `tools/vrm_structure/`: layered pixel analysis of diagrams, tables and drawings, so that the text model gets exact
-  facts instead of a vision model's guesses: OCR text with positions (PP-OCRv5, CPU), boxes with their text,
-  arrow-anchored connections (a tree), tables with row and column spans, process columns, per-word text colours,
-  labelled block arrows (letter, colour, direction) with the solid or dashed line they touch, and picture regions cut
-  out as crops for the vision model. Measured on 32 synthetic pictures nobody tuned on: 344 of 349 facts (98.6 %);
-  on three real diagrams (in-sample) 77 of 77. See its README for the caveats and the known limits. It needs numpy,
-  OpenCV, scikit-image and rapidocr, none of which the filter itself requires, and **the filter does not use it yet**.
-- `tests/test_structure.py` (11 tests, about one second) with `tests/structure_images.py` (pictures drawn with
-  OpenCV, OCR lines passed in by hand); skipped when numpy, OpenCV or scikit-image are missing.
+- (add new features here)
 
 ### Changed
 - (add behavior changes here)
 
 ### Fixed
 - (add bug fixes here)
+
+---
+
+## [0.6.0] - 2026-12-17
+Minor release: the optional **Vision Service**. The filter finds it by itself and works exactly as before without it.
+
+### Added
+- **Vision Service** (`python3 -m vrm_structure.service`, systemd unit `vrm-vision`, `127.0.0.1:8791`): one small local
+  HTTP service (standard-library server) that does everything an image needs except the language model's answer.
+  - *Pixel analysis* (`tools/vrm_structure`, see its README): OCR text with positions (PP-OCRv5, CPU), boxes with their
+    text, arrow-anchored connections, tables with row and column spans, process columns, per-word text colours,
+    labelled block arrows with their solid or dashed lines, and picture regions cut out as crops. The report goes to
+    the text model under its own header, with the instruction to trust it over the vision model on positions,
+    connections, table cells, arrows and lines. The `SUMMARY / DETAILS / OCR / UNCERTAINTY` headers are untouched.
+  - *Cut-out drawings*: up to `structure_max_crops` crops per image go to the vision model one by one ("what does this
+    drawing depict"), with the measured facts (directions, line styles) given as facts it must not contradict.
+  - *Whole-image analysis* (`POST /v1/analyze`, JSON lines: progress, then the finished block). The service runs the
+    filter file itself as its engine, so prompts, quality gate, retries, thinking handling and the "never store an
+    error" rules exist once. The vision backend comes from the valves the filter sends; valves whose names contain
+    `key`, `token`, `secret` or `password` are never sent and, if sent anyway, never used.
+  - *Store of finished analyses* in a SQLite file (mode 0600, 30 days, 3000 entries; `VRM_CACHE=off` keeps them in
+    memory), so a restart of Open WebUI or of the service forgets nothing. A failed or partly failed analysis is
+    reported and never stored.
+  - *Queue*: one whole-image analysis at a time (`VRM_MAX_CONCURRENT`); the others wait and say so in their status line.
+  - `/health`, `/status` (JSON) and `/` (a small status page). It answers only requests whose Host header is a loopback
+    name while it listens on loopback, and logs counts and timings only.
+  - *Size guard*: pictures are scaled down (area interpolation) to 2400 px on the long side before the pixel analysis,
+    and the report says so; pictures above 100 megapixels are refused before they are decoded. Measured on one table
+    picture: the same facts at 1672, 2000 and 2400 px; two of twelve arrow facts lost at 3000 px; at the full 5016 px it
+    found 7 figures where 5 are right and peaked at 860 MB, with the guard it finds the 5 and peaks at 450 to 650 MB.
+- **`install.sh`**: one command installs, updates or removes the service (`--dry-run`, `--no-systemd`, `--prefix`,
+  `--state-dir`, `--port`, `--from`, `--ref`, `--uninstall`, `--purge`). It builds a private Python environment (about
+  550 MB, nothing in the system Python or in Open WebUI changes), downloads the OCR models (13 MB, SHA-256 verified),
+  writes the unit, starts it, tests it with a built-in picture and **puts everything back when that test fails**
+  (a failed update brings the old version back and running). It refuses folders it did not create.
+- A failed update of `install.sh` now says what is true afterwards: "the previous version is running again" (and warns when it is not),
+  instead of "nothing is left running".
+- `python3 -m vrm_structure.selftest` (health, pixel analysis and a text-recognition check on a built-in picture),
+  `python3 -m vrm_structure.fetch_models --check`, `tools/vrm_structure/requirements.txt`.
+- **Valves**: `vision_service_url` (default `auto`; `off`, or a web address that is always used and whose failures are
+  reported), `vision_service_timeout_s` (900), `structure_timeout_s` (60), `structure_max_crops` (3),
+  `structure_max_chars` (12000), `structure_crop_prompt`.
+- Tests: 160 in total (77 in 0.5.2, 19 for the pixel analysis added with it before this release, and: `tests/test_service.py` (14: the service endpoints and the filter together with it),
+  `tests/test_install.py` (22: the real `install.sh` runs in a temporary folder with stand-ins for systemctl, uv, useradd and
+  curl), 24 more for the filter's use of the service in `tests/test_filter.py`, 4 for the speed helpers below).
+
+### Changed
+- **Speed of the pixel analysis under NumPy 2.5.5.** That release needs about 17 times longer than 2.5.3 for a maximum over the
+  colour axis of a picture (`array.max(axis=2)`) and for the mean of selected pixels (107 ms against 6 ms for 3.8 megapixels), which
+  made the analysis of one large picture take 22 s instead of 8 s, with identical results. `detect.chan_max` and `detect.mean_color`
+  return exactly the same numbers through calls that are fast in every NumPy version; on 28 test pictures the reports are
+  identical before and after (same hashes), and the total time went from 398 s to 207 s with the same packages. Four tests prove
+  the equality (including the last bit of the mean, which a plain `cv2.mean` gets wrong) and keep the slow call out of the package.
+- The filter asks for the service by itself (`vision_service_url` = `auto`). Without a service nothing changes: one
+  `GET /health` per minute at most, an INFO line in the log, no note to the model. A service that answered once is
+  trusted for ten minutes at a time; if it fails later, that is reported (`IMAGE STRUCTURE ANALYSIS FAILED (...)`)
+  and the block is not stored.
+- The pixel analysis of an image starts next to the vision call, so it adds no waiting time.
+- Log lines (counts only, as before): one per structure call, one when a service is found, one per minute when none is.
+
+### Known
+- `multi_image_strategy = block` does not use the service.
+- The follow-up pipes do not use the service.
+- The numbers: 344 of 349 checkable facts (98.6 %) on 32 synthetic pictures nobody tuned on, and 77 of 77 on three real
+  diagrams that were used while building it (in-sample). The benchmark gives the same result with the package
+  versions of two different days. Real scans and photos will score lower. Not covered yet: leader lines of anatomy
+  drawings, rotated pages, handwriting, tables without lines, UI screenshots beyond text lines with positions, white
+  text on coloured pills.
+- Memory: about 35 MB right after the start, 0.4 to 0.6 GB resident once pictures have been analysed, a peak of 750 MB on
+  the heaviest test picture.
 
 ---
 

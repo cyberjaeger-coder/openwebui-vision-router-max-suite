@@ -14,12 +14,14 @@ guessing. It is a **layered** design, each layer doing what it is good at:
 | 4. Meaning | what a drawing shows, the whole image | the VLM, outside this package: the whole image as today, plus each crop from layer 3 |
 
 `report.render(info)` turns layers 1 to 3 into the text block that is meant to be injected next to the VLM's answer.
+Since 0.6.0 the Open WebUI filter uses it through the **Vision Service** below, which `install.sh` (repository root)
+installs with one command; the rest of this page is for using the package directly and for development.
 
 ## Install and use
 
 ```bash
-pip install numpy opencv-python-headless scikit-image rapidocr onnxruntime
-PYTHONPATH=tools python3 -m vrm_structure.fetch_models          # about 13 MB; --server adds a 84 MB detector
+pip install -r tools/vrm_structure/requirements.txt             # the package set that was tested (see the header of that file)
+PYTHONPATH=tools python3 -m vrm_structure.fetch_models          # about 13 MB, SHA-256 verified; --check only verifies; --server adds an 84 MB detector
 PYTHONPATH=tools python3 -m vrm_structure.report picture.png    # prints the report, writes crops to /tmp/crops
 ```
 
@@ -34,6 +36,38 @@ picture on two cores. Nothing leaves the machine.
 
 The OCR engine is only needed when you do not pass the OCR lines in yourself (`analyze_full(path, lines=...)`),
 which is what the tests do.
+
+## The Vision Service (`service.py`, installed by `install.sh`)
+
+```bash
+PYTHONPATH=tools python3 -m vrm_structure.service               # 127.0.0.1:8791; install.sh runs it as the systemd unit `vrm-vision`
+PYTHONPATH=tools python3 -m vrm_structure.selftest --spawn      # starts one on a free port, tests it with a built-in picture, stops it
+```
+
+A standard-library HTTP server in one process. It does the pixel analysis, cuts out the drawings, and, for the whole-image
+analysis, runs the **filter file itself** as its engine (`engine.py` loads it by path; the installer copies it next to the
+package), so prompts, quality gate, retries and the "never store an error" rules exist once. The vision backend comes
+from the valves the filter sends with each request; valves whose names contain `key`, `token`, `secret` or `password` are
+never sent and, if sent anyway, never used.
+
+| Endpoint | What it does |
+|---|---|
+| `GET /health` | `{"ok", "service": "vrm-vision", "protocol": 2, "version", "features": ["structure", "analyze"]}`; `analyze` is listed only when the engine loads |
+| `GET /status`, `GET /` | counters, queue, recent analysis times, size and hit counts of the store: as JSON and as a small page |
+| `POST /analyze` | pixel analysis only: `{"image_b64", "crops": N}` returns `{"report", "figures": [{"id", "bbox", "facts", "png_b64"}], "n_figures", "size"}` (protocol 1, for filters older than 0.6.0) |
+| `POST /v1/analyze` | the whole analysis: `{"image_b64", "question", "valves": {…}}` returns JSON lines, `{"status": …}` while it works, then `{"block", "cached", "ms"}` or `{"error"}` |
+
+* **Store.** Finished analyses go to a SQLite file (mode 0600, 30 days, 3000 entries, key = engine version + image hash +
+  question + valves), so a restart of Open WebUI or of the service forgets nothing. Only complete analyses are stored: an
+  error or a partly failed analysis is reported and never stored.
+* **Queue.** One whole-image analysis at a time (`VRM_MAX_CONCURRENT`); the others wait and say so in their status line.
+* **Guards.** Bodies above 32 MiB and pictures above 24 MiB are refused; pictures above 100 megapixels are refused before
+  they are decoded; pictures are scaled down (area interpolation) to 2400 px on the long side before the pixel analysis and the
+  report says so. On a table picture the same facts came out at 1672, 2000 and 2400 px; two of twelve arrow facts were lost at 3000 px.
+  While it listens on loopback it answers only requests whose Host header is a loopback name; there is no login.
+* **Settings** (environment, `/etc/vrm-vision/vrm-vision.env` under systemd): `VRM_HOST`, `VRM_PORT`, `VRM_MAX_CONCURRENT`, `VRM_CACHE=off`,
+  `VRM_CACHE_TTL_DAYS`, `VRM_CACHE_ENTRIES`, `VRM_STATE_DIR`, `VRM_OCR_MODELS`, `VRM_ENGINE_PATH`.
+* **Logs** hold counts and timings only (never image data, text or questions).
 
 ## What the report looks like (a table with drawings beside it)
 
@@ -79,18 +113,21 @@ VLM is asked what a drawing depicts.
 * Rotated pages, handwriting, curved or dashed connectors between boxes, tables without borders.
 * Screenshots of dialogs: no boxes are reported (boxes of a user interface are nested containers); the text lines with
   positions are listed instead.
-* Wiring into the filter (a service the filter calls, crops analysed by the VLM) is a separate step; see `CLAUDE.md`.
+* The filter does not use the service in `multi_image_strategy = block`, and the follow-up pipes do not use it.
 
 ## Files
 
 | File | Role |
 |---|---|
-| `ocr_engine.py`, `fetch_models.py` | OCR engine set-up (lazy import) and the model download |
+| `ocr_engine.py`, `fetch_models.py` | OCR engine set-up (lazy import) and the model download (SHA-256 verified, `--check`) |
 | `detect.py` | boxes, text assignment, arrow-anchored edges |
 | `tables.py` | grid reconstruction with row and column spans |
 | `layers.py` | colour names, per-word colours, process columns, block arrows, vertical lines, figure facts |
 | `report.py` | `analyze_full` (all layers) and `render` (the text); command line entry |
+| `service.py`, `engine.py`, `store.py` | the Vision Service: HTTP server and queue, loader of the filter file as engine, SQLite store of finished analyses |
+| `selftest.py` | health, pixel analysis and a text-recognition check on a built-in picture (`--url …` or `--spawn`); what `install.sh` runs last |
+| `requirements.txt` | the tested package set: the lower bounds are guesses, only the versions listed in the header comment were verified |
 | `synth.py`, `synth_bench.py` | synthetic pictures with ground truth and their scoreboard (needs Pillow and DejaVu fonts) |
 
 Tests: `python3 -m unittest discover -s tests` (`tests/test_structure.py` draws its own pictures with OpenCV and is
-skipped when numpy, OpenCV or scikit-image are missing).
+skipped when numpy, OpenCV or scikit-image are missing; `tests/test_service.py` needs only pydantic).
