@@ -1,7 +1,8 @@
 """Offline tests of install.sh: the real script runs in a temporary folder with stand-ins for uv, systemctl, useradd and
 the other commands that touch the system. They check what is installed where, the order of the steps, and that a failed
 self-test puts everything back (fresh install and update). Nothing is downloaded and nothing outside the temp folder
-changes. The tests that use the systemd path need root (they stub systemctl), the others do not.
+changes. The tests that use the systemd path need root (they stub systemctl), the others do not. One class runs the check
+"can an account without special rights run the environment's Python" with the real setpriv (root needed).
 """
 
 import os
@@ -18,13 +19,21 @@ INSTALL = os.path.join(REPO, "install.sh")
 IS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
 
 STUBS = {
-    # uv: "venv ... DIR" makes DIR/bin/python (a stand-in that logs and answers the selftest), "pip" does nothing
+    # uv: "venv ... DIR" makes DIR/bin/python (a stand-in that logs and answers the selftest), "pip" does nothing.
+    # STUB_UV_PRIVATE=1 puts a file PRIVATE beside the Python (the setpriv stand-in then refuses it, as if the Python were
+    # in a private folder); STUB_UV_PY_TARGET=FILE makes the Python a link to FILE instead (for the real setpriv).
     "uv": """#!/bin/sh
 echo "uv $*" >> "$STUB_LOG"
 case "$1" in
   venv)
+    echo "uv-env UV_PYTHON_INSTALL_DIR=${UV_PYTHON_INSTALL_DIR:-}" >> "$STUB_LOG"
     for last; do :; done
     mkdir -p "$last/bin"
+    rm -f "$last/bin/python"
+    if [ -n "$STUB_UV_PY_TARGET" ]; then
+      ln -s "$STUB_UV_PY_TARGET" "$last/bin/python"
+      exit 0
+    fi
     cat > "$last/bin/python" <<'PY'
 #!/bin/sh
 echo "python $*" >> "$STUB_LOG"
@@ -34,7 +43,8 @@ case "$*" in
 esac
 exit 0
 PY
-    chmod +x "$last/bin/python" ;;
+    chmod +x "$last/bin/python"
+    if [ -n "$STUB_UV_PRIVATE" ]; then : > "$last/bin/PRIVATE"; fi ;;
 esac
 exit 0
 """,
@@ -47,6 +57,12 @@ case "$1" in
   start | restart) : > "$state" ;;
   stop) rm -f "$state" ;;
 esac
+exit 0
+""",
+    # setpriv --reuid=N --regid=N --clear-groups PYTHON ...: refuses a Python that has a file PRIVATE beside it
+    "setpriv": """#!/bin/sh
+echo "setpriv $*" >> "$STUB_LOG"
+[ -e "$(dirname "$4")/PRIVATE" ] && exit 126
 exit 0
 """,
     "useradd": '#!/bin/sh\necho "useradd $*" >> "$STUB_LOG"\nexit 0\n',
@@ -168,7 +184,11 @@ class DryRunAndUnit(InstallCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("daemon-reload", out)
         self.assertIn("systemctl enable vrm-vision", out)
+        self.assertIn("account without special rights can run", out)
         self.assertFalse(os.path.exists(self.unit))
+        rc, out = self.install("--dry-run", "--no-systemd")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("account without special rights", out)
 
     def test_unit_text(self):
         rc, out = self.install("--print-unit")
@@ -402,6 +422,114 @@ class SystemdInstall(InstallCase):
         for part in ("--system", "--no-create-home", "vrm-vision"):
             self.assertIn(part, line)
 
+    def test_a_python_that_uv_has_to_fetch_goes_into_the_programs_own_folder(self):
+        # uv's own folder for Pythons is in the home of root by default; a service account cannot enter that
+        rc, out = self.install()
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"uv-env UV_PYTHON_INSTALL_DIR={self.opt}/python", self.calls())
+        # and the check ran, with the id of "nobody", on the Python of the environment
+        self.assertTrue(
+            any(
+                c.startswith("setpriv --reuid=65534")
+                and c.endswith(f"{self.opt}/venv/bin/python -c import sys")
+                for c in self.calls()
+            ),
+            self.calls(),
+        )
+
+    def test_an_environment_whose_python_is_private_is_refused_and_later_rebuilt(self):
+        # 1st run: the Python is in a private folder (1st failure seen on a real machine: exit 203/EXEC, Permission denied)
+        rc, out = self.install(STUB_UV_PRIVATE="1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("cannot be run by an account without special rights", out)
+        self.assertIn("--python PATH", out)
+        self.assertFalse(os.path.exists(self.unit), "nothing may be registered")
+        self.assertFalse(
+            any(c.startswith("uv pip install") for c in self.calls()),
+            "the packages must not be downloaded into an environment that cannot work",
+        )
+        self.assertFalse(any(c.startswith("systemctl") for c in self.calls()))
+        # 2nd run: the stale environment is not reused, it is built again and works
+        mark = len(self.calls())
+        rc, out = self.install()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("building it again", out)
+        self.assertNotIn("reusing the Python environment", out)
+        self.assertTrue(any(c.startswith("uv venv") for c in self.calls()[mark:]))
+        self.assertFalse(
+            os.path.exists(os.path.join(self.opt, "venv", "bin", "PRIVATE"))
+        )
+        self.assertTrue(os.path.exists(self.active))
+        # 3rd run: a good environment is reused as before (a second try is quick)
+        mark = len(self.calls())
+        rc, out = self.install()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("reusing the Python environment", out)
+        self.assertFalse(any(c.startswith("uv venv") for c in self.calls()[mark:]))
+
+    def test_the_failure_message_names_the_real_python(self):
+        rc, out = self.install("--python", "/usr/bin/python3", STUB_UV_PRIVATE="1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"{self.opt}/venv/bin/python", out)
+
+
+def _setpriv_works():
+    """True when this machine lets us run a command as the account without special rights (root and setpriv needed)."""
+    if not (IS_ROOT and shutil.which("setpriv")):
+        return False
+    p = subprocess.run(
+        ["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "true"],
+        capture_output=True,
+    )
+    return p.returncode == 0
+
+
+@unittest.skipUnless(
+    _setpriv_works(), "needs root and a setpriv that can switch to the id 65534"
+)
+class RealUnprivilegedCheck(InstallCase):
+    """The same check with the real setpriv (no stand-in), as it runs on a machine: a Python in a private folder is
+    refused, a Python that everybody can run is accepted, and a stale environment from a failed first try is rebuilt.
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.remove(os.path.join(self.bin, "setpriv"))  # the real one is found instead
+        os.chmod(
+            self.tmp, 0o755
+        )  # 'nobody' must be able to walk down to the environment ...
+        self.private = os.path.join(self.tmp, "private")
+        os.makedirs(self.private)
+        os.chmod(self.private, 0o700)  # ... but not into this folder (like /root)
+        self.target = os.path.join(self.private, "python3")
+        with open(self.target, "w") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(self.target, 0o755)
+
+    def test_a_python_everybody_can_run_is_accepted(self):
+        rc, out = self.install()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("is installed in", out)
+
+    def test_a_python_in_a_private_folder_is_refused(self):
+        rc, out = self.install(STUB_UV_PY_TARGET=self.target)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("cannot be run by an account without special rights", out)
+        self.assertIn(os.path.realpath(self.target), out)
+        self.assertFalse(os.path.exists(self.unit))
+
+    def test_the_stale_environment_of_a_failed_try_is_rebuilt(self):
+        rc, out = self.install(STUB_UV_PY_TARGET=self.target)
+        self.assertEqual(rc, 1, out)
+        venv_python = os.path.join(self.opt, "venv", "bin", "python")
+        self.assertTrue(os.path.islink(venv_python))
+        rc, out = self.install()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("building it again", out)
+        self.assertFalse(os.path.islink(venv_python), "a Python of its own now")
+        with open(self.target) as fh:  # nothing was written through the old link
+            self.assertEqual(fh.read(), "#!/bin/sh\nexit 0\n")
+
 
 class FolderSafety(InstallCase):
     def test_a_folder_that_is_not_ours_is_not_touched(self):
@@ -443,6 +571,10 @@ class FolderSafety(InstallCase):
         self.assertEqual(rc, 0, out)
         self.assertFalse(any(c.startswith("systemctl") for c in self.calls()))
         self.assertFalse(any(c.startswith("useradd") for c in self.calls()))
+        self.assertFalse(
+            any(c.startswith("setpriv") for c in self.calls()),
+            "under your own account nobody else has to run the Python",
+        )
         self.assertTrue(any("selftest --spawn" in c for c in self.calls()))
         self.assertIn("not started (no systemd)", out)
         self.assertIn("vrm_structure.service", out)

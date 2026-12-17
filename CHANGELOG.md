@@ -52,9 +52,9 @@ Minor release: the optional **Vision Service**. The filter finds it by itself an
 - **Valves**: `vision_service_url` (default `auto`; `off`, or a web address that is always used and whose failures are
   reported), `vision_service_timeout_s` (900), `structure_timeout_s` (60), `structure_max_crops` (3),
   `structure_max_chars` (12000), `structure_crop_prompt`.
-- Tests: 160 in total, all passing in the system Python and in a fresh environment with the newest packages (77 in 0.5.2, 19 for the pixel analysis added with it before this release, and: `tests/test_service.py` (14: the service endpoints and the filter together with it),
-  `tests/test_install.py` (22: the real `install.sh` runs in a temporary folder with stand-ins for systemctl, uv, useradd and
-  curl), 24 more for the filter's use of the service in `tests/test_filter.py`, 4 for the speed helpers below).
+- Tests: 166 in total, all passing in the system Python and in a fresh environment with the newest packages (77 in 0.5.2, 19 for the pixel analysis added with it before this release, and: `tests/test_service.py` (14: the service endpoints and the filter together with it),
+  `tests/test_install.py` (28: the real `install.sh` runs in a temporary folder with stand-ins for systemctl, uv, setpriv, useradd and
+  curl; three of them use the real `setpriv` when run as root), 24 more for the filter's use of the service in `tests/test_filter.py`, 4 for the speed helpers below).
 
 ### Changed
 - **Speed of the pixel analysis under NumPy 2.5.5.** That release needs about 17 times longer than 2.5.3 for a maximum over the
@@ -70,6 +70,23 @@ Minor release: the optional **Vision Service**. The filter finds it by itself an
   and the block is not stored.
 - The pixel analysis of an image starts next to the vision call, so it adds no waiting time.
 - Log lines (counts only, as before): one per structure call, one when a service is found, one per minute when none is.
+
+### Fixed
+- **`install.sh` on a machine where `uv` had already fetched a Python for another program** (found by the first install on a
+  real machine, 2026-12-17, before this release: Open WebUI's own `uv tool install` had left Python 3.12 in
+  `/root/.local/share/uv`). `uv venv` linked that interpreter into the new environment, `/root` is closed to every other
+  account, and the unit `vrm-vision` died at once with "Permission denied" (exit status 203/EXEC) until the self-test gave up
+  and the installer put the unit back. Now:
+  - a Python that uv has to fetch goes into `$PREFIX/python`, and uv looks for managed Pythons only there (it uses the
+    system's Python 3.10 or newer when there is one, as before);
+  - right after the environment is built, before the 550 MB of packages, the installer checks that an account without
+    special rights (the id of `nobody`, through `setpriv`; skipped without root, systemd or `setpriv`) can run its Python,
+    and stops with a message that names the interpreter and `--python PATH` when it cannot;
+  - an environment left behind by an earlier failed try that fails the same check is built again instead of reused (a good
+    one is still reused, so a second try stays quick).
+- The closing message of a failed run no longer says only that the files under the program folder stay: it names the account
+  and the two folders that stay as well, and the command that removes all of it (`--uninstall --purge`).
+- Six tests for this; run against the previous `install.sh`, all six fail.
 
 ### Known
 - `multi_image_strategy = block` does not use the service.

@@ -111,6 +111,11 @@ from `open_webui`.
    (or `--ref <tag or branch>` to download). It needs about 1.2 GB free disk (the private environment is about 550 MB, the models 13 MB), about 1 GB
    RAM headroom, PyPI and GitHub access; it changes nothing outside `/opt/vrm-vision`, `/var/lib/vrm-vision`, `/etc/vrm-vision`, the unit
    `/etc/systemd/system/vrm-vision.service` and the account `vrm-vision`. Its own self-test must pass or it puts everything back.
+   The service account owns nothing, so the Python of the environment must be runnable by any account: `uv venv` alone links a
+   Python that uv fetched earlier into `/root/.local/share/uv` (Open WebUI's own install leaves one there), `/root` is mode 700, and the unit
+   dies with `Permission denied`, status 203/EXEC (seen on CT 101, 2026-12-17, the first real install; the stand-in tests could not see it
+   because they run as one user). Since then the installer sets `UV_PYTHON_INSTALL_DIR=$PREFIX/python`, checks the interpreter as the id
+   65534 through `setpriv` right after building the environment, and rebuilds a stale environment that fails the check.
 2. `curl http://127.0.0.1:8791/health` answers `"ok": true`; then deploy the filter file (steps above, valves untouched). `vision_service_url` stays `auto`.
 3. Verify: send an image to a text-only model; the log shows the `vision-router:` line and a service line; the answer reflects table cells/arrows
    correctly; send the same image again: the service answers from its store (`/status` counts a hit). Restart Open WebUI and ask again: still a hit.

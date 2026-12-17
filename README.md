@@ -506,6 +506,12 @@ Use this if you run small LLM/VLMs and want to avoid overload.
   and GitHub, and Python 3.10 or newer or `uv`. When the self-test fails, the script prints the service's last log
   lines, undoes what this run changed (a failed update starts the previous version again and says so) and keeps the files
   it downloaded under its own folder, so that a second try is quick. `--dry-run` shows the steps without changing anything.
+- “cannot be run by an account without special rights”: the Python the environment was built on sits in a private folder
+  (typically one that `uv` fetched into `/root` for another program), and the service account cannot start it
+  (`journalctl -u vrm-vision` shows “Permission denied”, status 203/EXEC). The installer keeps the Pythons it has to fetch
+  under its own folder and uses the system's Python 3.10 or newer when there is one; if it still stops with this message, run
+  it again with `--python /usr/bin/python3` (or any other Python 3.10+ that every account can run). An environment left by the
+  failed try is built again automatically.
 
 ### “Follow-up answers are vague or say the details are missing”
 - Keep `reask_earlier_images` at 1 or higher so a new question is put to the vision model again, and check

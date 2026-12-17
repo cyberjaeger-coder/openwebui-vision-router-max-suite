@@ -246,7 +246,7 @@ on_error() {
   else
     say "nothing is left running."
   fi
-  say "The files under $PREFIX are kept so that a second try is quick; --uninstall removes them."
+  say "What this run had already made stays, so that a second try is quick (the files under $PREFIX, and the account and the folders for settings and stored analyses); --uninstall --purge removes all of it."
   exit 1
 }
 
@@ -329,17 +329,33 @@ preflight() {
   fi
 }
 
+# The service runs under an account of its own that owns nothing here, so the Python of the environment must be runnable by
+# such an account. It is not when that Python sits in a private folder: uv, left to itself, links an interpreter that it
+# fetched earlier (for Open WebUI, say) from the home of root, and /root is closed to every other account; the unit then
+# fails with "Permission denied" and exit status 203/EXEC. True when an account without special rights (the numeric id of
+# "nobody") can run "$1", and when that cannot be tested here (no root, no systemd unit, no setpriv: the self-test at the end
+# still catches it). setpriv changes the identity directly, without PAM, so it works in a bare container too.
+python_runnable_by_others() {
+  { [ "$SYSTEMD" = 1 ] && [ "$(id -u)" -eq 0 ] && have setpriv; } || return 0
+  setpriv --reuid=65534 --regid=65534 --clear-groups "$1" -c 'import sys' >/dev/null 2>&1
+}
+
 build_venv() {
   STAGE="building the Python environment"
   if [ -d "$PREFIX/venv" ] && [ -x "$VENV_PY" ] && [ "$DRY" = 0 ]; then
-    say "reusing the Python environment in $PREFIX/venv"
-    return 0
+    if python_runnable_by_others "$VENV_PY"; then
+      say "reusing the Python environment in $PREFIX/venv"
+      return 0
+    fi
+    say "the Python environment in $PREFIX/venv cannot be used by the service account (its Python is in a private folder); building it again"
+    rm -rf "$PREFIX/venv"
   fi
   run mkdir -p "$PREFIX"
   if [ "$DRY" = 0 ]; then : >"$PREFIX/.$NAME-install"; fi # marks the folder as ours (the uninstall refuses any other)
   if [ -n "$USE_UV" ]; then
     say "creating the Python environment with uv"
-    run "$USE_UV" venv --quiet --python "${PYTHON:->=3.10}" "$PREFIX/venv"
+    # A Python that uv has to fetch goes into our own folder, and one that uv fetched earlier into somebody's home is not used.
+    run env UV_PYTHON_INSTALL_DIR="$PREFIX/python" "$USE_UV" venv --quiet --python "${PYTHON:->=3.10}" "$PREFIX/venv"
   else
     say "creating the Python environment"
     if [ "$DRY" = 1 ]; then
@@ -348,6 +364,13 @@ build_venv() {
       "${PYTHON:-python3}" -m venv "$PREFIX/venv" ||
         die "python3 -m venv failed; on Debian or Ubuntu: apt install python3-venv (or install 'uv')"
     fi
+  fi
+  if [ "$DRY" = 1 ]; then
+    if [ "$SYSTEMD" = 1 ]; then plan "check that an account without special rights can run $VENV_PY (the service account must)"; fi
+  else
+    if [ -d "$PREFIX/python" ]; then chmod -R go-w,a+rX "$PREFIX/python"; fi
+    python_runnable_by_others "$VENV_PY" ||
+      die "the Python of the new environment ($(readlink -f "$VENV_PY" 2>/dev/null || printf '%s' "$VENV_PY")) cannot be run by an account without special rights, so the service account could not start it. A Python in a private folder does that (for example one that uv fetched into /root for another program). Use --python PATH with a system Python 3.10 or newer (such as /usr/bin/python3), then run this again."
   fi
 }
 
