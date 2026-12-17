@@ -7,4 +7,4 @@ Entry points: `report.analyze_full(path)` and `report.render(info)`; CLI: `pytho
 
 # Bump when the text of the pixel report changes: the service keeps finished analyses (key = this, the engine
 # version, the picture, the question and the settings), and an analysis made with the old report text must not be served.
-REPORT_FORMAT = "2"  # 2: the FULL TEXT section (box and line texts shortened in the outline are repeated in full)
+REPORT_FORMAT = "3"  # 2: the FULL TEXT section (box and line texts shortened in the outline are repeated in full); 3: small-letter and photograph notes

@@ -481,6 +481,11 @@ prepare_account() {
 #VRM_CACHE=off
 #VRM_CACHE_TTL_DAYS=30
 #VRM_CACHE_ENTRIES=3000
+# Small letters (a photo of a screen or a page): the text is read a second time from an enlarged copy when that reads more.
+# off = never; the largest enlarged copy in megapixels (memory is about 250 MB per megapixel); the seconds one picture may take.
+#VRM_ADJUST=off
+#VRM_ADJUST_MAX_MP=3.2
+#VRM_ADJUST_MAX_SECONDS=45
 # A second, read-only address for monitors on other machines (the SAMPO cockpit): GET /health and GET /status only, and only
 # with a client key. Off while VRM_STATUS_HOST is not set. Make a key per client with
 #   PYTHONPATH=$PREFIX/app $VENV_PY -m vrm_structure.clients add NAME

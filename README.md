@@ -505,6 +505,11 @@ Use this if you run small LLM/VLMs and want to avoid overload.
   which can be wrong about it. The measured scores (see above) come from clean synthetic pictures and from three real
   diagrams used while building it; real scans and photos will score lower.
 - `multi_image_strategy = block` and the two follow-up pipes do not use the service.
+- Photographs of screens and pages (letters under about 12 px high) read worse than clean pictures: the Vision Service reads the text
+  region a second time from an enlarged copy and does not look for arrows or drawings in a photograph or a page of text. In the
+  one real test about 65 % of the words reached the text model (the first reading gave under 1 %); digits, punctuation and
+  look-alike letters stay the least reliable, and strong perspective or blur is not undone. Send the original photo, not a
+  screenshot of it, and keep the text as large in the frame as you can.
 - The look tool depends on the text model calling it: a model that does not call tools never uses it, and a small model may
   write vague questions (the answer quality of a look is bounded by the vision model, the measured facts of a cut-out help
   most). The tool switch in the chat's "+" menu is not kept across a page reload in the tested Open WebUI build; attach the

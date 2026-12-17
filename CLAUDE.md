@@ -15,6 +15,7 @@ pipes/graph_followup_pipe.py                     experimental graph/diagram pipe
 openwebui_tools/look_at_image_tool.py            the look tool (0.7.0): a thin hand-over; the filter holds the pictures and does the looking
 tests/test_filter.py                             offline tests (fake Ollama on 127.0.0.1; a fake Vision Service for the filter side)
 tests/test_look.py                               offline tests of the look tool: store, scopes, regions, limits, hint, results, tool file, filter + fakes together
+tests/test_adjust.py                             offline tests of tools/vrm_structure/adjust.py (small letters, photograph and page-of-text guard) with fake OCR engines
 tests/test_service.py                            offline tests of the service's whole-analysis endpoint and of filter + service together (needs only pydantic)
 tests/test_install.py                            offline tests of install.sh: the real script in a temp folder with stand-ins for systemctl, uv, useradd, curl
 tests/test_status.py                             offline tests of the read-only status address and of the client-key command (real sockets on 127.0.0.1)
@@ -24,7 +25,9 @@ tools/vrm_structure/                             the Vision Service and the pixe
                                                    service.py (HTTP server, queue), engine.py (loads the filter file as the engine), store.py (SQLite store
                                                    of finished analyses), status_listener.py + clients.py (read-only second address with a key per client),
                                                    selftest.py, fetch_models.py, requirements.txt (tested package set);
-                                                   detect.py, tables.py, layers.py, report.py, ocr_engine.py (the analysis)
+                                                   detect.py, tables.py, layers.py, report.py, ocr_engine.py (the analysis),
+                                                   adjust.py (second, enlarged reading of small letters; photograph and page-of-text tests),
+                                                   synth_photo.py (synthetic photographs of a terminal screen with known text, and their scoreboard)
 install.sh                                       one-command installer of the service: private venv, models, systemd unit `vrm-vision`, self-test, rollback
 tools/ocr_blocks_prototype.py                    prototype only, not used by the filter: OCR text blocks with pixel coordinates
 tools/bench/                                     ab_think.py (thinking on or off) and ab_eyes.py (vision models and an OCR model) on the same pictures through
@@ -40,7 +43,7 @@ dist/RELEASE_INFO.txt                            written when a release artifact
 python3 -m unittest discover -s tests -v          # needs only Python 3 and pydantic
 VRM_FILTER_PATH=/path/to/other/copy.py python3 -m unittest discover -s tests   # test another copy of the filter
 black --check filters tests && python3 -m pyflakes filters tests               # style, if installed
-black --check tools/vrm_structure openwebui_tools tests/structure_images.py tests/test_structure.py tests/test_service.py tests/test_install.py tests/test_look.py   # the structure package, the tool and the new tests are black-formatted too
+black --check tools/vrm_structure openwebui_tools tests/structure_images.py tests/test_structure.py tests/test_service.py tests/test_install.py tests/test_look.py tests/test_adjust.py   # the structure package, the tool and the new tests are black-formatted too
 bash -n install.sh && shellcheck -S style install.sh                            # the installer (shellcheck: `pip install shellcheck-py`)
 python3 -m unittest tests.test_service tests.test_install                       # service and installer only (no numpy/OpenCV needed)
 PYTHONPATH=tools python3 -m vrm_structure.report picture.png                   # layered analysis of one picture (needs the optional packages and `python3 -m vrm_structure.fetch_models`)
@@ -119,6 +122,28 @@ from `open_webui`.
   HTTP 413 (`Maximum request body size 1048576 exceeded`; the "actual body size" it reports is only what it had read when it
   gave up) above 1 MiB, which is about 780 KB of picture after base64. Since 0.5.2 the filter re-encodes images above
   `max_image_bytes` (700 KB) with Pillow before the call. Raising the limit belongs to the gateway, not to this filter.
+
+## Facts about photographs of screens and pages (observed 2026-12-17 with one real phone photo; re-check with `synth_photo` after changes)
+
+- The pixel analysis was built for clean diagrams. On a photo of a console (1280x720, letters about 9 px high, about 490 words) the
+  first version of the report held 2 words, five invented "figures" and about ten block arrows (noise and glyph edges), and the lines
+  inside a false figure were dropped. Since the fix: a photograph or a page of text skips connections, block arrows, vertical lines and
+  figures (`adjust.is_photo`, `adjust.is_text_page`), a figure with more than 6 OCR lines is dropped as text (`report.MAX_FIGURE_LINES`),
+  and small letters are read a second time from an enlarged copy (`adjust.improve`).
+- The PP-OCRv5 reading of such a photo **swings with the enlargement factor and the detector size** in a way that is not monotonic: 1.25x
+  (detector side 1600) 65 %, 1.5x with side 1920 21 to 27 % (the detector missed half of the lines; the same copy with side 1600 gave 62 %),
+  1.75x 63 %, 2x 63 to 68 %, 2.5x 69 to 71 %, 3x 70 %. Memory grows with it (about 765 MB at 2x, 1.6 GB at 3x in the sandbox process:
+  `VRM_ADJUST_MAX_MP` caps the copy). Hence two factors and "keep the better reading".
+- No gain from: rotating by +-0.4 degrees (the lines tilt by +0.9 to -0.5 degrees from top to bottom, which is perspective), CLAHE,
+  level stretching, inverting, `unclip` 1.0/1.3/1.6. Cropping to the text region alone changes the result (54.7 % against 46.5 % at 1x).
+- The number of **letters in lines read with confidence 0.6 or more** (`adjust.readable`) tracks the true share of words found well
+  (46.5 % to 1579 letters, 26.7 % to 1325, 67.7 % to 3040, 70.8 % to 3170), so it decides between readings without the answer key.
+- The median OCR box height is the trigger. On blurred synthetic photos the boxes of several small lines merge into tall ones (24 px
+  for 10 px letters), so photographs and pages of text use the wider limit (28 px). An autocorrelation of the ink rows for the line
+  pitch was tried instead and rejected: it found no period on the real photo.
+- The share of pixels that differ from the 5x5 median alone does not tell a photograph from a text page (dense small text raises it
+  to 0.34 to 0.52 as well); it takes the number of colours too (`photo_stats`: real photo 0.323 and 134 colours, clean diagrams
+  0.0 to 0.163 and 11 to 203).
 
 ## Deploying a new version to an Open WebUI instance
 
@@ -226,6 +251,13 @@ from `open_webui`.
     For reference the pixel report read 201 of the 350 words before the `FULL TEXT` section and 342 after it. Nothing was changed: MiniCPM-V on the CPU stays the default
     eye, Qwen3-VL-8B is the option when the GPU is idle, PaddleOCR-VL with the table prompt is a cheap second opinion for tables (not wired in). A small sample on one
     machine: a direction, not a benchmark.
+- **Photographs, next steps (not built):** (1) a hand-drawn marker arrow on a photo (the live photo had a red one pointing at the last
+  line): detect the red stroke and its tip and name the nearest text line ("RED MARKER ... points left at the line: ..."); the
+  synthetic scoreboard already measures whether that line is found. (2) Merge the readings of several scales per line: the union of the
+  words of all scales reached 82 to 92 % on the real photo, a best-per-position merge only 75 to 79 % (alpha letters x confidence with
+  overlap suppression), a containment-based merge 47 % (merged-line boxes win), so a merge needs a per-line quality score first.
+  (3) Perspective correction of the text block (keystone) before the second reading. (4) A compact line format when a photo report
+  exceeds `structure_max_chars` (a dense console gave 9.4 kB of 12 kB).
 - **Table and diagram prompts:** detect the image type first, then ask for a markdown table or a node/edge list.
 - **A vision service across hosts** (for example as a node of an external orchestrator) that picks the model (GPU first, CPU as fallback), owns the queue and cache for
   several clients, and returns structured text, with the filter a thin client of the same protocol. The local case is built (0.6.0: queue of one, store, status page).

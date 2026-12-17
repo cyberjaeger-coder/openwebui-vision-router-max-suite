@@ -5,6 +5,7 @@ import sys
 import cv2
 import numpy as np
 
+from . import adjust
 from .ocr_engine import engine
 
 _ENG = {}
@@ -44,6 +45,14 @@ def ocr_lines(path, det="pp-ocrv5_mobile_det.onnx"):
     if det not in _ENG:
         _ENG[det] = engine(det=det)
     return _to_lines(_ENG[det](path, return_word_box=True))
+
+
+def ocr_image(img, det="pp-ocrv5_mobile_det.onnx", side=1600):
+    """Lines (with words) read from an image array; `side` is the detector's size limit, one engine is kept per size."""
+    key = (det, side)
+    if key not in _ENG:
+        _ENG[key] = engine(det=det, side=side)
+    return _to_lines(_ENG[key](img, return_word_box=True))
 
 
 def ocr_array(img, det="pp-ocrv5_mobile_det.onnx"):
@@ -355,14 +364,40 @@ def detect_edges(bgr, boxes, lines, debug=None):
 def analyze(path, det="pp-ocrv5_mobile_det.onnx", lines=None):
     """Boxes and connections of one image. `lines` (OCR lines) can be injected, which is what the tests do."""
     bgr = cv2.imread(path)
+    boxes = detect_boxes(bgr)
+    adjusted = None
+    photo = adjust.is_photo(bgr)
     if lines is None:
         lines = ocr_lines(path, det)
-    boxes = detect_boxes(bgr)
+        # small letters (a photo of a screen or page): the text region is read again from an enlarged copy when that reads more
+        lines, adjusted = adjust.improve(
+            bgr,
+            lines,
+            lambda im, side: ocr_image(im, det, side),
+            plain=photo or adjust.is_text_page(lines, boxes),
+        )
+    text_page = adjust.is_text_page(lines, boxes)
     free = assign_text(boxes, lines)
     dbg = {}
-    edges, notes = detect_edges(bgr, boxes, lines, dbg)
+    if (
+        photo or text_page
+    ):  # noise, text edges and uneven light look like thin connectors to the search
+        edges, notes = [], [
+            "connections are not looked for (photograph or page of text)"
+        ]
+    else:
+        edges, notes = detect_edges(bgr, boxes, lines, dbg)
     return dict(
-        bgr=bgr, lines=lines, boxes=boxes, free=free, edges=edges, notes=notes, dbg=dbg
+        bgr=bgr,
+        lines=lines,
+        boxes=boxes,
+        free=free,
+        edges=edges,
+        notes=notes,
+        dbg=dbg,
+        adjust=adjusted,
+        photo=photo,
+        text_page=text_page,
     )
 
 

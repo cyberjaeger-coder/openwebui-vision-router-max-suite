@@ -84,7 +84,8 @@ never sent and, if sent anyway, never used.
   The traffic is plain HTTP: use it on a network you trust (a key only allows reading counters). If the address is not there yet when the
   service starts, it tries again every 30 s and the rest of the service is not held up.
 * **Settings** (environment, `/etc/vrm-vision/vrm-vision.env` under systemd): `VRM_HOST`, `VRM_PORT`, `VRM_STATUS_HOST`, `VRM_STATUS_PORT`,
-  `VRM_STATUS_CLIENTS`, `VRM_MAX_CONCURRENT`, `VRM_CACHE=off`, `VRM_CACHE_TTL_DAYS`, `VRM_CACHE_ENTRIES`, `VRM_STATE_DIR`, `VRM_OCR_MODELS`, `VRM_ENGINE_PATH`.
+  `VRM_STATUS_CLIENTS`, `VRM_MAX_CONCURRENT`, `VRM_CACHE=off`, `VRM_CACHE_TTL_DAYS`, `VRM_CACHE_ENTRIES`, `VRM_STATE_DIR`, `VRM_OCR_MODELS`, `VRM_ENGINE_PATH`, `VRM_ADJUST=off` (no second reading of small letters),
+  `VRM_ADJUST_MAX_MP` (largest enlarged copy in megapixels, 3.2; memory is about 250 MB per megapixel), `VRM_ADJUST_MAX_SECONDS` (45).
 * **Logs** hold counts and timings only (never image data, text or questions).
 
 ## What the report looks like (a table with drawings beside it)
@@ -142,10 +143,52 @@ arrow's direction as left in one of its two passes (it points right) and listed 
 model flagged the conflict instead of resolving it. That is why detection supplies directions and line styles, and the
 VLM is asked what a drawing depicts.
 
+## Small letters and photographs (`adjust.py`)
+
+A photo of a screen or a page gives letters of 8 to 12 px, which the OCR detector reads badly (it finds boxes of text, not of
+letters), and noise, moire and the edges of letters look like thin connectors, block arrows and drawings to the shape search.
+Two things handle that:
+
+1. **A second reading, enlarged.** After the first OCR pass `adjust.improve` looks at the boxes: at least 8 lines read with
+   confidence, and a median box height under 17 px (under 28 px in a photograph or on a page of text, where blurred text makes tall
+   merged boxes). The region that holds the text (all lines plus two line heights) is cut out, enlarged with bicubic
+   interpolation by 30 / median height (1.25 to 3, steps of 0.25, at most `VRM_ADJUST_MAX_MP` megapixels) and read again with
+   a detector size that holds it. The second reading replaces the first only when the lines read with confidence (conf 0.6 or
+   more) hold at least 1.1 times the letters; when the first factor gains less than 1.3 times, a second factor (0.625 of the first)
+   is tried. Positions are mapped back to the original pixels. Pictures with normal letters never get here.
+2. **No shapes in a photograph or a page of text.** `is_photo` (noise: 30 % or more of the pixels differ from their 5x5 median by
+   two grey levels, and 100 or more colours of 24-level bins with 50 px each, on a copy of at most 1280 px) and `is_text_page` (30 or
+   more lines, at most two boxes) turn the connection search, block arrows, vertical lines and figure regions off; the report says
+   so in a `NOTE:` line. A picture region with more than six OCR lines is text, not a figure (`report.MAX_FIGURE_LINES`).
+
+Measured 2026-12-17 (counts only; the real picture's transcription is not in the repository):
+
+| Picture | Words reaching the report | Before |
+|---|---|---|
+| One real phone photo of a console, 1280x720, letters about 9 px high, about 490 words | 64.6 % (76.5 % with one wrong letter tolerated), no invented figures or arrows | 0.4 % (2 words), five invented figures, about ten arrows |
+| `synth_photo` mild, 4 pictures | 99.2 %, arrow line found 4 of 4 | same |
+| `synth_photo` medium, 4 pictures | 84.1 %, 4 of 4 | same |
+| `synth_photo` hard, 4 pictures | 62.3 %, 3 of 4 | 58.4 % |
+| `synth_photo` extreme, 4 pictures (stress: unreadable by design) | 9.2 %, 0 of 4 | same |
+| The 32 clean synthetic diagrams | 344 of 349 facts | the same |
+
+Caveats: the second reading costs about 20 to 25 s and 0.4 to 0.5 GB more memory at 3 megapixels on two CPU cores. The result
+depends on the factor in a way nobody explains well (the same 1920x1080 copy read 62 % with one detector size and 21 to 27 % with
+another), so the code tries a second factor and keeps the better reading, and a different photo can still read worse than a first
+reading of 46 %. Not tried or not built: correcting perspective (keystone), taking the best reading per line over several scales
+(the union of the words of all scales reaches 82 to 92 % of the known words, a simple merge only 75 to 79 %), and reading
+handwriting. Straightening the tilt, CLAHE, level stretching and inverting gave nothing on the real photo.
+
+`python3 -m vrm_structure.synth_photo DIR [N]` writes N synthetic photographs per level with their answer keys and
+`python3 -m vrm_structure.synth_photo --score DIR` prints the share of known words found in the report and whether the line under
+the red arrow was found (needs Pillow and the DejaVu Sans Mono font; `VRM_FONT_MONO` sets another font file).
+
 ## Not done yet (known limits)
 
 * Leader lines and callouts of anatomy drawings (which label points at which part).
 * Rotated pages, handwriting, curved or dashed connectors between boxes, tables without borders.
+* Photographs with strong perspective or blur: the second reading helps but cannot undo them (see "Small letters and photographs").
+  Hand-drawn marks on a photo (a marker arrow) are not detected, only the text around them.
 * Screenshots of dialogs: no boxes are reported (boxes of a user interface are nested containers); the text lines with
   positions are listed instead.
 * The filter does not use the service in `multi_image_strategy = block`, and the follow-up pipes do not use it.
@@ -163,7 +206,9 @@ VLM is asked what a drawing depicts.
 | `status_listener.py`, `clients.py` | the read-only second address with a key per client, and the command that makes and removes the keys |
 | `selftest.py` | health, pixel analysis and a text-recognition check on a built-in picture (`--url …` or `--spawn`); what `install.sh` runs last |
 | `requirements.txt` | the tested package set: the lower bounds are guesses, only the versions listed in the header comment were verified |
+| `adjust.py` | small letters and photographs: the second, enlarged reading of the text region, and the photograph and page-of-text tests |
 | `synth.py`, `synth_bench.py` | synthetic pictures with ground truth and their scoreboard (needs Pillow and DejaVu fonts) |
+| `synth_photo.py` | synthetic photographs of a terminal screen (tilt, perspective, blur, noise, moire, JPEG) with known text and their scoreboard |
 
-Tests: `python3 -m unittest discover -s tests` (`tests/test_structure.py` draws its own pictures with OpenCV and is
-skipped when numpy, OpenCV or scikit-image are missing; `tests/test_service.py` needs only pydantic).
+Tests: `python3 -m unittest discover -s tests` (`tests/test_structure.py` and `tests/test_adjust.py` draw their own pictures with
+OpenCV and are skipped when numpy, OpenCV or scikit-image are missing; `tests/test_service.py` needs only pydantic).

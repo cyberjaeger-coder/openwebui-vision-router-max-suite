@@ -31,6 +31,18 @@ def clip(t, n=TREE_CLIP):
     return t if len(t) <= n else t[: n - 1] + "…"
 
 
+MAX_FIGURE_LINES = 6  # a picture region with more OCR lines than this is treated as text, not as a drawing
+
+
+def lines_inside(bbox, lines):
+    x0, y0, x1, y1 = bbox
+    return sum(
+        1
+        for l in lines
+        if x0 <= (l["x0"] + l["x1"]) / 2 <= x1 and y0 <= (l["y0"] + l["y1"]) / 2 <= y1
+    )
+
+
 def figure_regions(bgr, boxes, lines, edges_dbg_ink=None, min_ink=2500):
     """Picture-like regions: thick, compact clusters of ink that are neither boxes, text nor thin connectors."""
     h, w = bgr.shape[:2]
@@ -83,6 +95,10 @@ def analyze_full(path, crops_dir=None, lines=None):
     res = detect.analyze(path, lines=lines)
     bgr, boxes, lines = res["bgr"], res["boxes"], res["lines"]
     h, w = bgr.shape[:2]
+    photo = bool(res.get("photo"))
+    plain = photo or bool(
+        res.get("text_page")
+    )  # no shapes are looked for in a photograph or a page of text
     out = dict(
         path=path,
         size=[w, h],
@@ -90,6 +106,9 @@ def analyze_full(path, crops_dir=None, lines=None):
         boxes=boxes,
         edges=res["edges"],
         notes=res["notes"],
+        photo=photo,
+        text_page=bool(res.get("text_page")),
+        adjust=res.get("adjust"),
     )
     # text colours per word
     layers.word_styles(bgr, lines)
@@ -103,17 +122,20 @@ def analyze_full(path, crops_dir=None, lines=None):
     out["columns"] = layers.find_columns(
         bgr, boxes, skip_ids=cell_ids, explicit_edges=res["edges"]
     )
-    # arrows and lines
-    arrows = layers.block_arrows(bgr, lines, boxes)
-    ignore = [a["bbox"] for a in arrows] + [
-        (int(l["x0"]), int(l["y0"]), int(l["x1"]), int(l["y1"])) for l in lines
-    ]
-    ignore += [b["bbox"] for b in boxes]
-    vlines = layers.vertical_lines(bgr, ignore)
-    links = layers.link_arrows(arrows, vlines)
+    # arrows and lines (not in a photograph or a page of text: noise and glyph edges there look like block arrows and drawings)
+    if plain:
+        arrows, vlines, links = [], [], []
+    else:
+        arrows = layers.block_arrows(bgr, lines, boxes)
+        ignore = [a["bbox"] for a in arrows] + [
+            (int(l["x0"]), int(l["y0"]), int(l["x1"]), int(l["y1"])) for l in lines
+        ]
+        ignore += [b["bbox"] for b in boxes]
+        vlines = layers.vertical_lines(bgr, ignore)
+        links = layers.link_arrows(arrows, vlines)
     out["arrows"], out["vlines"], out["links"] = arrows, vlines, links
     # picture regions
-    figs = figure_regions(bgr, boxes, lines)
+    figs = [] if plain else figure_regions(bgr, boxes, lines)
     for f in figs:
         f.update(layers.figure_facts(bgr, f, arrows, vlines, links))
         xs0 = (
@@ -170,7 +192,10 @@ def analyze_full(path, crops_dir=None, lines=None):
             + reg[..., 2]
         )
         f["colors"] = int((np.unique(keys, return_counts=True)[1] >= 20).sum())
-        if f["colors"] >= 25 or f["arrows"]:
+        # a region that holds a page of text lines is text, not a drawing: its lines must reach the report
+        if (f["colors"] >= 25 or f["arrows"]) and lines_inside(
+            f["bbox"], lines
+        ) <= MAX_FIGURE_LINES:
             keep.append(f)
     for i, f in enumerate(keep, 1):
         if f["id"] != f"f{i}" and f.get("crop_file"):
@@ -281,6 +306,23 @@ def render(info):
     out = [
         f"IMAGE STRUCTURE (found by pixel analysis, not by a language model; image {W}x{H} px, x to the right, y downward)"
     ]
+    adj = info.get("adjust")
+    if adj and adj.get("used"):
+        out.append(
+            f"NOTE: the letters are small (about {adj['median_h']:.0f} px), so the text was read again from a copy enlarged "
+            f"{adj['k']:g}x, which gave {adj['after'] / max(adj['before'], 1):.1f} times the readable letters of the first reading. "
+            "All positions are in the pixels of the original picture."
+        )
+    if info.get("photo") or info.get("text_page"):
+        what = (
+            "a photograph"
+            if info.get("photo")
+            else "a page of text lines (a document, a terminal, a photo of a screen)"
+        )
+        out.append(
+            f"NOTE: this looks like {what}, so arrows, drawings and connections are not looked for. "
+            "Letters can be misread: digits (0 and 8, 1 and 7), punctuation and letters that look alike are the least reliable."
+        )
     seq = {
         frozenset(p)
         for c in info["columns"]

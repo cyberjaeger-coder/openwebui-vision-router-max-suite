@@ -43,10 +43,48 @@ makes the answers better but is not required.
   defaults; no existing valve was renamed or removed.
 - `tests/test_look.py` (118 tests): store, scopes, region parsing, limits, hint, results, tool file, and the filter and the
   fake vision model and Vision Service working together.
+- **Small letters and photographs** (`tools/vrm_structure/adjust.py`, Vision Service): when the first reading shows small letters
+  (OCR boxes lower than 17 px, or lower than 28 px in a photograph or on a page of text, at least 8 lines read with confidence),
+  the region that holds the text is read **again from an enlarged copy** (factor 1.25 to 3 in steps of 0.25, aimed at boxes of
+  30 px; the copy is limited to 3.2 megapixels; a second factor is tried when the first gains less than 1.3 times). The second
+  reading replaces the first **only when it gives at least 1.1 times the readable letters**, and every position is mapped back to
+  the pixels of the original picture, so nothing else in the report changes. Pictures with letters of a normal size are not
+  touched and read exactly as before. The report says so in a `NOTE:` line (the size of the letters, the factor, the gain).
+  Settings of the service: `VRM_ADJUST=off`, `VRM_ADJUST_MAX_MP` (3.2), `VRM_ADJUST_MAX_SECONDS` (45).
+- **Photograph and page-of-text guard**: a photograph (noise and many colours) or a page of text (30 or more lines and at most
+  two boxes: a document, a terminal, a photo of a screen) is no diagram. Connections, block arrows, vertical lines and picture
+  regions are **not looked for** there, because noise and the edges of letters look like arrows and drawings. A second `NOTE:`
+  line says that, and that digits (0/8, 1/7), punctuation and look-alike letters are the least reliable.
+- `tools/vrm_structure/synth_photo.py`: synthetic photographs of a terminal screen with known text and a hand-drawn red arrow
+  (levels `mild`, `medium`, `hard`, `extreme`: tilt, perspective, dimming, blur, noise, moire, JPEG) and a scoreboard
+  (`python3 -m vrm_structure.synth_photo DIR [N]`, then `--score DIR`): the share of the known words that reach the report and
+  whether the line under the arrow is found. Counts only.
+- `tests/test_adjust.py` (30 tests): the small-letter rule, the factor and the memory limit, mapping back to the original
+  pixels, when the second reading is used and when it is not, the photograph and page-of-text guard, the whole analysis with
+  a fake OCR engine, and the scoring helpers.
 
 ### Changed
 - The filter reads `__metadata__` for the user id and chat id (Open WebUI passes them to filters and tools alike).
 - `_call_structure_service` accepts a `crops` override (the look tool asks for measured facts without cut-out drawings).
+- A picture region (a "figure") that holds more than six OCR lines is text, not a drawing: it is no longer reported as a figure,
+  so its lines reach the report instead of vanishing into the figure.
+- `REPORT_FORMAT` is `3` (the report text has the two new `NOTE:` lines): analyses stored by the service before are simply not
+  found and are made again.
+
+### Fixed
+- **A photographed page of small text was unreadable for the text model** (found 2026-12-17 with a phone photo of a console,
+  1280x720, letters about 9 px high, about 490 words): the report held 2 of the words, invented five "figures" and about ten
+  block arrows out of noise and dropped the lines inside them, so the model honestly refused to answer. Measured on that photo
+  with the counts of known words that reach the report (the transcription stays on the machine of the author, not in this
+  repository): **0.4 % before; 64.6 % after (76.5 % when one wrong letter is tolerated)**, no figures, no arrows, 9.4 kB,
+  about 24 s on two CPU cores. On the 16 synthetic photographs of `synth_photo.py` the same code reads: mild 99.2 %, medium
+  84.1 %, hard 62.3 % (58.4 % without the enlargement), extreme 9.2 % (unreadable by design); the arrow's line is found in
+  4 of 4, 4 of 4, 3 of 4 and 0 of 4. The 32 clean synthetic diagrams still score 344 of 349 facts: nothing changed there.
+- What did **not** help, measured on the same photo: straightening the tilt (the text tilts by +0.9 to -0.5 degrees from the top to
+  the bottom of the picture, which is perspective, not rotation), CLAHE, level stretching, inverting, a different `unclip`.
+  The result also swings with the enlargement factor (1.5x with a larger detector size found 21 to 27 %, 1.25x and 1.75x 53 to
+  65 %, 2x to 3x 63 to 71 %), which is why a second factor is tried. Taking the best line of several scales would reach 75 to
+  79 % with a simple merge (the union of the words of all scales is 82 to 92 %); not built, see the developer notes.
 
 ### Verified live (2026-12-17, Open WebUI 0.14.0 build with `access_grants`, Qwen4 Plain as the text model)
 - A drawn test picture with a tiny serial plate: the whole-picture pass misread one character, the look at the plate's
