@@ -12,7 +12,9 @@ user-facing description.
 filters/openwebui-vision-router-max-filter.py   the filter (one self-contained file, stdlib + pydantic)
 pipes/vision_followup_pipe.py                    experimental follow-up pipe
 pipes/graph_followup_pipe.py                     experimental graph/diagram pipe
+openwebui_tools/look_at_image_tool.py            the look tool (0.7.0): a thin hand-over; the filter holds the pictures and does the looking
 tests/test_filter.py                             offline tests (fake Ollama on 127.0.0.1; a fake Vision Service for the filter side)
+tests/test_look.py                               offline tests of the look tool: store, scopes, regions, limits, hint, results, tool file, filter + fakes together
 tests/test_service.py                            offline tests of the service's whole-analysis endpoint and of filter + service together (needs only pydantic)
 tests/test_install.py                            offline tests of install.sh: the real script in a temp folder with stand-ins for systemctl, uv, useradd, curl
 tests/test_status.py                             offline tests of the read-only status address and of the client-key command (real sockets on 127.0.0.1)
@@ -38,7 +40,7 @@ dist/RELEASE_INFO.txt                            written when a release artifact
 python3 -m unittest discover -s tests -v          # needs only Python 3 and pydantic
 VRM_FILTER_PATH=/path/to/other/copy.py python3 -m unittest discover -s tests   # test another copy of the filter
 black --check filters tests && python3 -m pyflakes filters tests               # style, if installed
-black --check tools/vrm_structure tests/structure_images.py tests/test_structure.py tests/test_service.py tests/test_install.py   # the structure package and the new tests are black-formatted too
+black --check tools/vrm_structure openwebui_tools tests/structure_images.py tests/test_structure.py tests/test_service.py tests/test_install.py tests/test_look.py   # the structure package, the tool and the new tests are black-formatted too
 bash -n install.sh && shellcheck -S style install.sh                            # the installer (shellcheck: `pip install shellcheck-py`)
 python3 -m unittest tests.test_service tests.test_install                       # service and installer only (no numpy/OpenCV needed)
 PYTHONPATH=tools python3 -m vrm_structure.report picture.png                   # layered analysis of one picture (needs the optional packages and `python3 -m vrm_structure.fetch_models`)
@@ -72,6 +74,12 @@ from `open_webui`.
    other method, no page), only with `Authorization: Bearer <key>`, one key per client, only the SHA-256 kept (`clients.py`). It is off unless
    `VRM_STATUS_HOST` is set; never add a route there that does work or shows image data, text or questions, never log a key, and keep the refusal
    counters (`status_refused`) and the 429 limit. The analysis address stays on loopback.
+12. **Pictures for the look tool live in memory only, per user and chat.** The store (`sys.modules["_vision_router_max_bridge"]`) is never
+   written to disk and never logged; the key is `<user id>|<chat id>` and **both** ids are required (no ids, nothing stored, `LOOK FAILED` on
+   look); one chat can never reach another's pictures; the TTL (`look_store_ttl_s`) and the memory cap (`look_store_max_mb`, least recently used
+   first) are enforced on every access; the number of looks per answer is limited (`look_max_calls`, keyed by the assistant message id). A look
+   returns text only, marks text read from the picture as data, and a failure is `LOOK FAILED: ... do not guess`, never an empty answer, never cached
+   (rules 2 and 3 apply). The tool file contains no logic beyond the hand-over.
 
 ## Facts about Open WebUI the filter relies on (observed in 0.14.0; re-check after upgrades)
 
@@ -87,6 +95,13 @@ from `open_webui`.
   the image from the stored chat, not from the message list the filter edits; in temporary chats this was not
   verified.
 - Status events (`__event_emitter__`) travel through the websocket; without it the status lines are not shown.
+- `__metadata__` carries the user id and the chat id (and `message_id`) to filters **and** to tools (verified live 2026-12-17); the look tool relies on
+  it. A tool created through the API with `access_control: {}` is private to its owner (in builds with `access_grants`: `access_grants: []`).
+  `POST /api/v1/functions/id/<id>/update` takes `{id, name, meta, content}` and leaves valves, `is_active` and `is_global` alone; `POST /api/v1/tools/create`
+  creates a tool. Open WebUI rewrites the plain strings `from utils`, `from apps`, `from main`, `from config` inside plugin code: keep them out of new files.
+- Tools are switched on per chat in the "+" menu of the message box (or attached to the model); in the observed build the switch and the per-chat
+  "Function calling" parameter are **not** kept across a page reload. A tool call shows up in the stored chat as `output` items of type `function_call`
+  and `function_call_output` of the assistant message (read it with `GET /api/v1/chats/<id>`).
 
 ## Facts about vision backends (observed with MiniCPM-V 4.6 behind llama.cpp, 2026-12-16)
 
@@ -144,9 +159,23 @@ from `open_webui`.
    stored analyses made with another `REPORT_FORMAT` are simply not found. The installer needs no `HOME` since the fix of the same day, so it
    also runs from a transient unit (`systemd-run --collect --unit=… -p StandardOutput=file:/tmp/x.log …`), which survives a lost console.
 
+### Deploying the look tool (0.7.0 and later; optional)
+
+1. Update the filter first (steps above: Admin → Functions → Edit, valves untouched). It keeps the pictures and does the looking.
+2. Workspace → Tools → **+**, paste `openwebui_tools/look_at_image_tool.py`, save with the id `look_at_image`. Switch it on in the chat ("+" menu → Tools),
+   or attach it to the text model (Workspace → Models → Tools) to make it permanent. Through the API: `POST /api/v1/tools/create` with
+   `{id, name, content, meta: {description}, access_control: {}}` (private to the creator).
+3. Verify with a picture that has small text: ask for it, the model should call `look_at_image` with a region; the result starts `LOOK RESULT (IMAGE 1, cut-out …`.
+   A chat without a picture must answer `LOOK FAILED: no picture of this chat is available`. First live run 2026-12-17: a serial plate misread in the whole-picture
+   pass was read right by the cut-out look; a later text-only question about the legend was answered from a second look.
+4. Rollback: delete the tool (the filter then only holds pictures in memory for nothing: set `look_enabled` off to stop that), or put the previous filter back.
+5. Privacy: pictures stay in RAM of the Open WebUI process only, per user and chat, 30 minutes, 64 MB in all; nothing on disk, nothing in the log.
+   Known live weakness: the text model writes the question in the conversation language and the vision model answers such questions vaguely; the tool spec
+   now asks for English questions, and the measured facts of the cut-out carry the answer when the vision model does not.
+
 ## Release checklist (see `VERSIONING.md`)
 
-1. Bump `VERSION` and the `version:` header in the filter **and both pipes**.
+1. Bump `VERSION` and the `version:` header in the filter, **both pipes and the look tool** (`openwebui_tools/look_at_image_tool.py`).
 2. Add a `CHANGELOG.md` entry (Added / Changed / Fixed).
 3. Update `README.md` when valves or behaviour change.
 4. `python3 -m unittest discover -s tests` must pass.
@@ -156,11 +185,11 @@ from `open_webui`.
 
 - **Faster vision for follow-ups:** a GPU-hosted VLM (seconds instead of tens of seconds on CPU), or a
   fallback chain (GPU model first, CPU model if it is busy).
-- **A `look_at_image(question, image_number)` tool** for tool-capable models, so the text model asks targeted
-  questions only when it needs to (instead of the filter deciding when to look again). Needs image access from
-  the tool, e.g. a store keyed by image hash. With OCR blocks and coordinates in front of it, Qwen4 Plain asked exactly such
-  targeted questions ("is there a coloured box at x 492-656 above 'powinno być sztywne'?"); a region argument (crop by
-  coordinates) would let it get the answer.
+- **A `look_at_image(question, image, region)` tool** for tool-capable models: built in 0.7.0 (`openwebui_tools/look_at_image_tool.py`; the filter keeps the
+  pictures in memory per user and chat and does the looking; region = pixel box or words; measured facts of the cut-out from the Vision Service) and
+  live-tested 2026-12-17 (see "Deploying the look tool"). Still open: a `look_at_image` that finds the text line a marker arrow points at (needs the marker
+  detection below), per-question model choice (GPU eye for a look when it is idle), pictures from earlier turns that left the 30-minute window (a persistent
+  per-chat store would need a privacy decision: today nothing leaves RAM).
 - **Position-aware prompts:** ask the VLM to state where things are (top/bottom/left/right, order of text
   lines). In tests the text model hedged because the description did not say which of two text lines was on top.
 - **Persistent analysis store:** built into the Vision Service in 0.6.0 (SQLite, 30 days, 3000 entries, mode 0600; key = engine version, report format

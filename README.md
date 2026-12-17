@@ -34,6 +34,9 @@ This suite improves reliability for image+text chats by preferring **accuracy an
   text with positions, boxes and the arrows between them, table cells with merged rows, process columns, arrow
   colours and directions are *measured* by pixel analysis instead of guessed; the vision model is used for what a
   drawing means. The filter finds the service by itself; without it nothing changes
+- **A tool to look again** (optional [`look_at_image`](#5-tool--look-at-image-optional)): a text-only model can ask one specific
+  question about a picture of the chat, or about one region of it ("what does the small plate in the bottom right say?"),
+  instead of living with the first description
 - Optional follow-up pipes for:
   - **Vision Follow-up** (targeted missing-details query)
   - **Graph/Diagram extraction** (nodes/edges/labels/legend with minimal interpretation)
@@ -112,6 +115,25 @@ dental diagrams that were used while building it (in-sample). "98 %" means the s
 on those sets, not "98 % of everything a human reads"; real scans and photos will score lower.
 The `FULL TEXT` section matters for the words: on four real pictures with a known text of 350 words in all, the report
 carried 201 of those words before the section existed and 342 with it (counts only; the texts stay with the author).
+
+### 5) Tool — Look at image (optional)
+`openwebui_tools/look_at_image_tool.py`. A normal Open WebUI tool with one function, `look_at_image(question, image, region)`.
+The text model calls it when the picture analysis it was given lacks a detail, is unclear or contradicts itself.
+- `question`: one specific question (the tool spec asks the model to write it in English, which the vision model follows best;
+  text in the picture is quoted in its own language).
+- `image`: the picture number from the analysis (`IMAGE 2` is `2`); empty = the newest picture of the chat.
+- `region`: empty = the whole picture; `x0,y0,x1,y1` in the pixels of the structure report (x to the right, y downward); or
+  words: `top half`, `bottom right`, `left third`, `center`. A region is much sharper than the whole picture: small text is
+  read at its own size or scaled up, and the Vision Service adds **measured** text, boxes and arrows of that cut-out.
+- The reply is text only: `LOOK RESULT (IMAGE n, whole picture | cut-out x..-.. y..-.. of WxH px; model=...)`, the vision
+  model's answer and, for a cut-out and when the Vision Service is installed, `MEASURED FACTS`. A failure is
+  `LOOK FAILED: ...` ("do not guess"), never an empty answer.
+- **The tool does not hold pictures, the filter does.** With `look_enabled` (default on) the filter keeps the pictures of each
+  chat **in memory only**: never on disk, never in the log, under the key *user id + chat id* (nothing is kept without both),
+  for 30 minutes after the last request or look (`look_store_ttl_s`), at most 64 MB for all chats together
+  (`look_store_max_mb`, least recently used first). A restart of Open WebUI forgets them; the tool then answers `LOOK FAILED`
+  and the user sends the picture again. One chat can never look at another chat's pictures.
+- At most 4 looks per answer (`look_max_calls`), each one a call to the vision model (tens of seconds on a CPU-only model).
 
 ---
 
@@ -295,6 +317,17 @@ PYTHONPATH=/opt/vrm-vision/app VRM_OCR_MODELS=/opt/vrm-vision/models \
 Memory use, measured on the test pictures: about 35 MB right after the start, 0.4 to 0.65 GB resident once pictures have
 been analysed, a peak of about 750 MB on the heaviest test picture. Plan for 1 GB of free RAM.
 
+### 5) Install the look tool (optional, 0.7.0 or later)
+Needs the filter 0.7.0 or later (it keeps the pictures and does the looking). Open WebUI → Workspace → Tools → **+**, paste
+`openwebui_tools/look_at_image_tool.py` and save it with the id **`look_at_image`** (the filter's valve `look_tool_id` names this id;
+change both if you use another). Then either
+- switch it on per chat (the **+** menu of the message box → Tools → *Look at image*), or
+- attach it to the text model (Workspace → Models → edit → Tools) to make it permanent.
+
+The tool is private to the account that created it until you share it. The text model has to be able to call tools
+(Open WebUI's *Function Calling*, `default` or `native`, both worked in the live tests; a model that cannot call tools simply
+never uses it). With `look_hint = auto` the filter tells the model about the tool only when it is attached or switched on.
+
 ---
 
 ## Valves added in 0.5.0
@@ -322,6 +355,23 @@ vision-router: model=<id> images=N current=N history=N cache_hits=N analyzed_now
 ```
 
 An image that has to be shrunk adds one more line with its sizes.
+
+## Valves added in 0.7.0
+
+| Valve | Default | Meaning |
+|---|---|---|
+| `look_enabled` | on | Keep the pictures of each chat in memory (this process only, never on disk or in the log) so that the [look tool](#5-tool--look-at-image-optional) can look at them again. Without the tool installed nothing else happens |
+| `look_hint` | `auto` | Tell the main model that it can look again, with picture numbers and sizes. `auto` only when the tool is attached to the model or switched on in the chat, `on` always, `off` never |
+| `look_tool_id` | `look_at_image` | The tool's id in Open WebUI; `look_hint = auto` uses it to see that the tool is attached |
+| `look_store_ttl_s` | `1800` | How long the pictures of a chat stay in memory after its last request or look |
+| `look_store_max_mb` | `64` | Memory limit for the stored pictures of all chats together; least recently used chats go first |
+| `look_max_calls` | `4` | Most looks per answer of the main model (`0` = no limit) |
+| `look_timeout_s` | `120` | Timeout of one look |
+| `look_max_chars` | `3000` | Longest text one look returns to the main model |
+| `look_min_side` | `640` | A cut-out whose long side is shorter than this is scaled up before the vision model sees it (`0` = never) |
+| `look_margin_pct` | `5` | Margin around a cut-out, in percent of its size, so that text at its edge is not cut in half |
+| `look_measure` | `auto` | For a cut-out also ask the Vision Service (when installed) for measured facts; `off` = never |
+| `look_prompt` | *(built in)* | Prompt for the vision model when it looks for the main model |
 
 ## Valves added in 0.6.0
 
@@ -455,6 +505,10 @@ Use this if you run small LLM/VLMs and want to avoid overload.
   which can be wrong about it. The measured scores (see above) come from clean synthetic pictures and from three real
   diagrams used while building it; real scans and photos will score lower.
 - `multi_image_strategy = block` and the two follow-up pipes do not use the service.
+- The look tool depends on the text model calling it: a model that does not call tools never uses it, and a small model may
+  write vague questions (the answer quality of a look is bounded by the vision model, the measured facts of a cut-out help
+  most). The tool switch in the chat's "+" menu is not kept across a page reload in the tested Open WebUI build; attach the
+  tool to the model for a permanent setting.
 - Dense diagrams and tables are the hard case. Structure usually survives, but the exact wording of small text is
   limited by the size of the vision model: a small model misreads letters (accents, similar-looking words) and may
   invent words in crowded boxes. For exact quotes, compare against the original or use a larger vision model.
@@ -521,6 +575,19 @@ Use this if you run small LLM/VLMs and want to avoid overload.
   it again with `--python /usr/bin/python3` (or any other Python 3.10+ that every account can run). An environment left by the
   failed try is built again automatically.
 
+### `LOOK FAILED: no picture of this chat is available`
+- The tool found no picture for this user and chat: none was sent in this chat, the Open WebUI process was restarted, the
+  pictures are older than `look_store_ttl_s`, or `look_enabled` is off. Send the picture again. Pictures are never shared
+  between chats or users, and nothing is kept for a request without a user id and a chat id.
+
+### `LOOK FAILED: the Vision Router MAX filter (version 0.7.0 or later) has not handled a picture …`
+- The filter is older than 0.7.0, is not active for this model, or has not seen a picture since Open WebUI started. Update or
+  enable the filter and send the picture again.
+
+### The model never calls the look tool
+- Check that the tool is switched on in the chat or attached to the model, that the model can call tools (Function Calling),
+  and that the system message of the request contains a `LOOK TOOL:` note (`look_hint`).
+
 ### “Follow-up answers are vague or say the details are missing”
 - Keep `reask_earlier_images` at 1 or higher so a new question is put to the vision model again, and check
   that the image was sent within the last `reask_window_turns` user messages.
@@ -569,8 +636,9 @@ tools/     vrm_structure/   the Vision Service and the pixel analysis behind it 
            bench/           ab_think.py and ab_eyes.py: A/B runs of the vision model's thinking, and of vision and OCR
                             models, on the same pictures through the Vision Service
            ocr_blocks_prototype.py   prototype only, not used by the filter
+openwebui_tools/   look_at_image_tool.py   the look tool: a thin hand-over to the filter, which keeps the pictures
 install.sh                  installs, updates or removes the Vision Service
-tests/     test_filter.py, test_service.py, test_install.py, test_status.py, test_bench.py,
+tests/     test_filter.py, test_look.py, test_service.py, test_install.py, test_status.py, test_bench.py,
            test_structure.py (+ structure_images.py)
 dist/      RELEASE_INFO.txt
 CHANGELOG.md  CLAUDE.md  LICENSE  NOTICE  README.md  VERSION  VERSIONING.md

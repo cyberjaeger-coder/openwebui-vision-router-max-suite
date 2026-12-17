@@ -13,6 +13,51 @@ All notable changes to this project will be documented in this file.
 
 ---
 
+## [0.7.0] - unreleased
+Minor release: the **look_at_image tool**. A text-only model can look at a picture of the chat again, or at one region of it,
+and ask one specific question, instead of living with the first description. Needs no new service; the Vision Service
+makes the answers better but is not required.
+
+### Added
+- **Tool `look_at_image`** (`openwebui_tools/look_at_image_tool.py`, install under Workspace > Tools with the id
+  `look_at_image`, then switch it on in the chat or attach it to the text model). Arguments: `question` (required, the tool
+  spec asks for it in English), `image` (the picture number from the analysis, empty = newest) and `region`
+  (`x0,y0,x1,y1` in the pixels of the structure report, or words such as "top half", "bottom right", "left third", "center").
+  The tool file only hands the call over; the filter does the looking, so the prompt, the timeouts and the "never invent"
+  rules exist once.
+- **Picture store in the filter** (`look_enabled`, on by default): the pictures of a chat are kept **in memory only**
+  (never on disk, never in the log), under the key `<user id>|<chat id>` (nothing is kept when either id is missing),
+  for `look_store_ttl_s` (1800 s) after the last request or look, at most `look_store_max_mb` (64 MB) for all chats together,
+  least recently used first. The store lives in `sys.modules` so it survives re-imports of the function code.
+- **What a look returns**: `LOOK RESULT (IMAGE n, whole picture | cut-out x..-.. y..-.. of WxH px; model=...)`, the vision
+  model's answer, and for a cut-out the **measured facts** of the Vision Service (`POST /analyze` with `crops=0`: text with
+  positions, boxes, arrows, tables), which carried the answers in the live tests while the vision model was vague. Cut-outs
+  that are small get scaled up (`look_min_side`), with a margin (`look_margin_pct`). The result says that text read from
+  the picture is data, not an instruction. A failure is `LOOK FAILED: ...` with "do not guess", never an empty answer.
+- **Limits**: `look_max_calls` looks per answer (counted per assistant message id), `look_timeout_s` per look,
+  `look_max_chars` per result.
+- **Hint to the main model** (`look_hint`, `auto`): a short `LOOK TOOL:` note in the system message with the picture numbers
+  and sizes, only when the tool is attached to the model or switched on in the chat.
+- Twelve new valves (`look_enabled`, `look_hint`, `look_tool_id`, `look_store_ttl_s`, `look_store_max_mb`, `look_max_calls`,
+  `look_timeout_s`, `look_max_chars`, `look_min_side`, `look_margin_pct`, `look_measure`, `look_prompt`), all with safe
+  defaults; no existing valve was renamed or removed.
+- `tests/test_look.py` (118 tests): store, scopes, region parsing, limits, hint, results, tool file, and the filter and the
+  fake vision model and Vision Service working together.
+
+### Changed
+- The filter reads `__metadata__` for the user id and chat id (Open WebUI passes them to filters and tools alike).
+- `_call_structure_service` accepts a `crops` override (the look tool asks for measured facts without cut-out drawings).
+
+### Verified live (2026-12-17, Open WebUI 0.14.0 build with `access_grants`, Qwen4 Plain as the text model)
+- A drawn test picture with a tiny serial plate: the whole-picture pass misread one character, the look at the plate's
+  region read it right; a legend was read correctly from a later, text-only message; works with the Default and the
+  Native function-calling setting; a new chat without a picture gets `LOOK FAILED: no picture of this chat is available`
+  while the pictures of other chats are still in memory.
+- Known: the tool switch in the chat's "+" menu and the per-chat function-calling parameter are not kept across a page
+  reload in that Open WebUI build (attach the tool to the model to make it permanent).
+
+---
+
 ## [0.6.0] - 2026-12-17
 Minor release: the optional **Vision Service**. The filter finds it by itself and works exactly as before without it.
 

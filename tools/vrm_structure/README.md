@@ -54,7 +54,7 @@ never sent and, if sent anyway, never used.
 |---|---|
 | `GET /health` | `{"ok", "service": "vrm-vision", "protocol": 2, "version", "features": ["structure", "analyze"]}`; `analyze` is listed only when the engine loads |
 | `GET /status`, `GET /` | counters, queue, recent analysis times, size and hit counts of the store: as JSON and as a small page |
-| `POST /analyze` | pixel analysis only: `{"image_b64", "crops": N}` returns `{"report", "figures": [{"id", "bbox", "facts", "png_b64"}], "n_figures", "size"}` (protocol 1, for filters older than 0.6.0) |
+| `POST /analyze` | pixel analysis only: `{"image_b64", "crops": N}` returns `{"report", "figures": [{"id", "bbox", "facts", "png_b64"}], "n_figures", "size"}` (protocol 1, for filters older than 0.6.0; since 0.7.0 the filter's look tool also uses it with `"crops": 0` to get the measured facts of one cut-out) |
 | `POST /v1/analyze` | the whole analysis: `{"image_b64", "question", "valves": {…}}` returns JSON lines, `{"status": …}` while it works, then `{"block", "cached", "ms"}` or `{"error"}` |
 
 * **Store.** Finished analyses go to a SQLite file (mode 0600, 30 days, 3000 entries, key = engine version + report format

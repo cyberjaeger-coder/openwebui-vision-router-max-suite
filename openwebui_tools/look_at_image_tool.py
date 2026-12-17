@@ -37,7 +37,7 @@ class Tools:
         Look at one of the pictures the user sent in this chat once more and answer ONE specific question about it.
         Use it when the picture analysis you were given lacks a detail, is unclear or contradicts itself: to read a label, check which box an arrow points to, count items or see what colour something is.
         Give a region to look at only a part of the picture; that is much sharper than looking at the whole picture. You get text only, never the picture itself.
-        :param question: One specific question about the picture or the region, for example "What does the label of the third box say?". Write it in the user's language.
+        :param question: One specific question about the picture or the region, for example "What does the label of the third box say?". Write it in English even if the conversation is in another language: the vision model follows English questions best, and it still reads text in any language inside the picture.
         :param image: The picture number from the analysis (IMAGE 2 is "2"). Leave empty for the newest picture.
         :param region: Optional part of the picture: "x0,y0,x1,y1" in the pixels of the structure report (x to the right, y downward), or words such as "top half", "bottom right", "left third", "center". Leave empty for the whole picture.
         """

@@ -1110,6 +1110,13 @@ class ToolFileTests(LookBase):
         for name in ("__user__", "__metadata__", "__event_emitter__"):
             self.assertIsNone(params[name].default)
 
+    def test_the_question_is_asked_for_in_english(self):
+        # live check 2026-12-17: a question written in Polish got a generic, useless answer from the vision model, the same
+        # question in English a precise one; the tool spec therefore asks for English
+        doc = inspect.getdoc(self.tools().look_at_image)
+        self.assertRegex(doc, r"(?m)^:param question: .*Write it in English")
+        self.assertNotIn("user's language", doc)
+
     def test_every_argument_the_model_fills_in_is_described(self):
         doc = inspect.getdoc(self.tools().look_at_image)
         for name in ("question", "image", "region"):
