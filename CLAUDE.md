@@ -17,6 +17,7 @@ tests/test_service.py                            offline tests of the service's 
 tests/test_install.py                            offline tests of install.sh: the real script in a temp folder with stand-ins for systemctl, uv, useradd, curl
 tests/test_status.py                             offline tests of the read-only status address and of the client-key command (real sockets on 127.0.0.1)
 tests/test_structure.py, structure_images.py     offline tests of tools/vrm_structure (pictures drawn with OpenCV; skipped without numpy/OpenCV/scikit-image)
+tests/test_bench.py                              offline tests of tools/bench/ab_eyes.py (the scoring helpers and a whole run against fake servers)
 tools/vrm_structure/                             the Vision Service and the pixel analysis behind it (see its README):
                                                    service.py (HTTP server, queue), engine.py (loads the filter file as the engine), store.py (SQLite store
                                                    of finished analyses), status_listener.py + clients.py (read-only second address with a key per client),
@@ -24,6 +25,9 @@ tools/vrm_structure/                             the Vision Service and the pixe
                                                    detect.py, tables.py, layers.py, report.py, ocr_engine.py (the analysis)
 install.sh                                       one-command installer of the service: private venv, models, systemd unit `vrm-vision`, self-test, rollback
 tools/ocr_blocks_prototype.py                    prototype only, not used by the filter: OCR text blocks with pixel coordinates
+tools/bench/                                     ab_think.py (thinking on or off) and ab_eyes.py (vision models and an OCR model) on the same pictures through
+                                                   the Vision Service; run inside the Open WebUI container; pictures are chosen by file size, never by name, and
+                                                   the ground-truth text of real pictures stays on the machine, never in the repository
 VERSION / VERSIONING.md / CHANGELOG.md           version policy and history
 dist/RELEASE_INFO.txt                            written when a release artifact is built
 ```
@@ -187,7 +191,12 @@ from `open_webui`.
     untouched); each crop (`structure_max_crops`) goes to the vision model with a "what does this drawing depict" prompt that states the directions as given
     facts; a failure of a service that answered once is named in the injected note and never cached. Code: `_service_plan`, `_delegate_analysis`,
     `_call_structure_service`, `_structure_finish` in the filter; `tools/vrm_structure/service.py` on the other side.
-  - Candidates to compare later: PaddleOCR-VL-1.6 (0.9 B, GGUF for llama.cpp) and Qwen3-VL 8B on the GPU as the "eyes" for crops.
+  - Compared on 2026-12-17 with `tools/bench/ab_eyes.py` (five pictures from real use, four of them with a known text of 350 words in all; the figure is the share of those
+    words found in the model's own text, counts only): MiniCPM-V 4.6 on the CPU with thinking off 25 to 39 % in two runs (8 to 20 s per picture); Qwen3-VL-8B on the GPU 69 %
+    (about 14 s per picture, the model swap not counted); PaddleOCR-VL-1.6 through llama-server, prompt `OCR:` 76 % and `Table Recognition:` 85 % (about 1 s per picture).
+    For reference the pixel report read 201 of the 350 words before the `FULL TEXT` section and 342 after it. Nothing was changed: MiniCPM-V on the CPU stays the default
+    eye, Qwen3-VL-8B is the option when the GPU is idle, PaddleOCR-VL with the table prompt is a cheap second opinion for tables (not wired in). A small sample on one
+    machine: a direction, not a benchmark.
 - **Table and diagram prompts:** detect the image type first, then ask for a markdown table or a node/edge list.
 - **A vision service across hosts** (for example as a node of an external orchestrator) that picks the model (GPU first, CPU as fallback), owns the queue and cache for
   several clients, and returns structured text, with the filter a thin client of the same protocol. The local case is built (0.6.0: queue of one, store, status page).
