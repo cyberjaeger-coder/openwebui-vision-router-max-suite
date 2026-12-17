@@ -275,7 +275,9 @@ What the installer does, in this order, and what it needs:
 | systemd unit | `/etc/systemd/system/vrm-vision.service` |
 
 `--no-systemd` installs under your own account and prints the command that starts the service; `--prefix`,
-`--state-dir`, `--port` and `--user` change the defaults. Remove it with `sudo ./install.sh --uninstall` (stored analyses
+`--state-dir`, `--port` and `--user` change the defaults. `--status-host ADDR` (and `--status-port N`) switch on a second,
+read-only address for a monitor on another machine: `GET /health` and `GET /status` only, with a key per client made by
+`python3 -m vrm_structure.clients add NAME` (see `tools/vrm_structure/README.md`); it is off unless you ask for it. Remove it with `sudo ./install.sh --uninstall` (stored analyses
 stay; `--purge` removes them and the account as well). Check it with `curl http://127.0.0.1:8791/health` or by opening
 `http://127.0.0.1:8791/` on that machine. This repeats the installer's own test:
 

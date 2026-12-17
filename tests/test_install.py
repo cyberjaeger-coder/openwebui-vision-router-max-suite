@@ -560,6 +560,107 @@ class MinimalEnvironment(InstallCase):
         self.assertNotIn("unbound variable", out)
 
 
+class StatusAddressOptions(InstallCase):
+    """--status-host and --status-port: the read-only second address of the service, off unless asked for."""
+
+    def env_path(self):
+        return os.path.join(self.etc, "vrm-vision.env")
+
+    def env_text(self):
+        with open(self.env_path()) as fh:
+            return "\n" + fh.read()
+
+    def test_the_unit_names_the_clients_file(self):
+        rc, out = self.install("--print-unit")
+        self.assertEqual(rc, 0, out)
+        self.assertIn(
+            f"Environment=VRM_STATUS_CLIENTS={self.etc}/status-clients",
+            out.splitlines(),
+        )
+
+    def test_it_is_off_unless_asked_for(self):
+        rc, out = self.install("--no-systemd")
+        self.assertEqual(rc, 0, out)
+        text = self.env_text()
+        self.assertIn("\n#VRM_STATUS_HOST=", text)
+        self.assertNotIn("\nVRM_STATUS_HOST=", text)
+        self.assertNotIn("status address", out)
+
+    def test_the_host_and_the_port_are_written_down_and_the_closing_message_says_how_to_make_a_key(
+        self,
+    ):
+        rc, out = self.install(
+            "--no-systemd", "--status-host", "192.168.22.199", "--status-port", "9000"
+        )
+        self.assertEqual(rc, 0, out)
+        text = self.env_text()
+        self.assertEqual(text.count("\nVRM_STATUS_HOST=192.168.22.199\n"), 1)
+        self.assertEqual(text.count("\nVRM_STATUS_PORT=9000\n"), 1)
+        self.assertNotIn(
+            "\n#VRM_STATUS_HOST=", text
+        )  # the commented line was replaced, not copied
+        self.assertIn("VRM_STATUS_HOST=192.168.22.199 VRM_STATUS_PORT=9000", out)
+        self.assertIn("vrm_structure.clients", out)
+
+    def test_an_existing_settings_file_keeps_its_lines_and_is_changed_in_place(self):
+        os.makedirs(self.etc)
+        with open(self.env_path(), "w") as fh:
+            fh.write("VRM_MAX_CONCURRENT=2\n")
+        self.assertEqual(
+            self.install("--no-systemd", "--status-host", "10.0.0.5")[0], 0
+        )
+        self.assertEqual(
+            self.env_text(), "\nVRM_MAX_CONCURRENT=2\nVRM_STATUS_HOST=10.0.0.5\n"
+        )
+        self.assertEqual(
+            self.install(
+                "--no-systemd", "--status-host", "10.0.0.6", "--status-port", "9001"
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.env_text(),
+            "\nVRM_MAX_CONCURRENT=2\nVRM_STATUS_HOST=10.0.0.6\nVRM_STATUS_PORT=9001\n",
+        )
+        # a later run without the options changes nothing and still says where the address is
+        rc, out = self.install("--no-systemd")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(
+            self.env_text(),
+            "\nVRM_MAX_CONCURRENT=2\nVRM_STATUS_HOST=10.0.0.6\nVRM_STATUS_PORT=9001\n",
+        )
+        self.assertIn("VRM_STATUS_HOST=10.0.0.6 VRM_STATUS_PORT=9001", out)
+
+    def test_bad_values_are_refused_before_anything_is_done(self):
+        for args in (
+            ["--status-host", "a b"],
+            ["--status-host", "x;y"],
+            ["--status-host", "$(id)"],
+            ["--status-host", "a/b"],
+            ["--status-port", "abc"],
+            ["--status-port", "0"],
+            ["--status-port", "70000"],
+        ):
+            rc, out = self.install("--no-systemd", *args)
+            self.assertEqual(rc, 1, (args, out))
+            self.assertIn("--status-", out)
+        self.assertFalse(os.path.exists(self.etc))
+
+    def test_a_dry_run_names_the_change_and_makes_none(self):
+        rc, out = self.install(
+            "--dry-run",
+            "--no-systemd",
+            "--status-host",
+            "192.168.22.199",
+            "--status-port",
+            "9000",
+        )
+        self.assertEqual(rc, 0, out)
+        self.assertIn("set VRM_STATUS_HOST=192.168.22.199", out)
+        self.assertIn("set VRM_STATUS_PORT=9000", out)
+        self.assertFalse(os.path.exists(self.etc))
+
+
 class FolderSafety(InstallCase):
     def test_a_folder_that_is_not_ours_is_not_touched(self):
         os.makedirs(self.opt)

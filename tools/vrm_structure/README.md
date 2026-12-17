@@ -65,8 +65,26 @@ never sent and, if sent anyway, never used.
   they are decoded; pictures are scaled down (area interpolation) to 2400 px on the long side before the pixel analysis and the
   report says so. On a table picture the same facts came out at 1672, 2000 and 2400 px; two of twelve arrow facts were lost at 3000 px.
   While it listens on loopback it answers only requests whose Host header is a loopback name; there is no login.
-* **Settings** (environment, `/etc/vrm-vision/vrm-vision.env` under systemd): `VRM_HOST`, `VRM_PORT`, `VRM_MAX_CONCURRENT`, `VRM_CACHE=off`,
-  `VRM_CACHE_TTL_DAYS`, `VRM_CACHE_ENTRIES`, `VRM_STATE_DIR`, `VRM_OCR_MODELS`, `VRM_ENGINE_PATH`.
+* **A second, read-only address for monitors on other machines** (`status_listener.py`, `clients.py`; off unless `VRM_STATUS_HOST` is set).
+  The service itself answers on loopback only and has no login. A monitor elsewhere (the SAMPO cockpit, say) still has to see whether it is
+  alive and what it is doing, so one more listener (default port 8792) serves `GET /health` and `GET /status` (the same JSON as on
+  loopback: counts, queue, timings, store size; never image data or text) and nothing else: no analysis, no change, no other path, no
+  other method (405). Every request needs `Authorization: Bearer <key>`, one key per client:
+
+  ```bash
+  PYTHONPATH=/opt/vrm-vision/app /opt/vrm-vision/venv/bin/python -m vrm_structure.clients add cockpit   # prints the key once
+  python3 -m vrm_structure.clients list | remove NAME | add NAME --sha256 HEX    # HEX = SHA-256 of a key made elsewhere
+  ```
+
+  Only the SHA-256 of a key is kept (`VRM_STATUS_CLIENTS`, default `/etc/vrm-vision/status-clients`, one `name sha256` per line); the
+  service reads the file again when it changes, so a client can be added or removed without a restart (the listener itself needs
+  `VRM_STATUS_HOST` in the settings file and a restart once; `install.sh --status-host ADDR [--status-port N]` writes it). A client
+  address that is refused 30 times in a minute is answered 429 for the rest of it; refusals are counted in `/status` (`status_refused`,
+  and `status_requests` for what was served) and noted in the log at most once a minute, with the count only. Keys are never logged.
+  The traffic is plain HTTP: use it on a network you trust (a key only allows reading counters). If the address is not there yet when the
+  service starts, it tries again every 30 s and the rest of the service is not held up.
+* **Settings** (environment, `/etc/vrm-vision/vrm-vision.env` under systemd): `VRM_HOST`, `VRM_PORT`, `VRM_STATUS_HOST`, `VRM_STATUS_PORT`,
+  `VRM_STATUS_CLIENTS`, `VRM_MAX_CONCURRENT`, `VRM_CACHE=off`, `VRM_CACHE_TTL_DAYS`, `VRM_CACHE_ENTRIES`, `VRM_STATE_DIR`, `VRM_OCR_MODELS`, `VRM_ENGINE_PATH`.
 * **Logs** hold counts and timings only (never image data, text or questions).
 
 ## What the report looks like (a table with drawings beside it)
@@ -142,6 +160,7 @@ VLM is asked what a drawing depicts.
 | `layers.py` | colour names, per-word colours, process columns, block arrows, vertical lines, figure facts |
 | `report.py` | `analyze_full` (all layers) and `render` (the text); command line entry |
 | `service.py`, `engine.py`, `store.py` | the Vision Service: HTTP server and queue, loader of the filter file as engine, SQLite store of finished analyses |
+| `status_listener.py`, `clients.py` | the read-only second address with a key per client, and the command that makes and removes the keys |
 | `selftest.py` | health, pixel analysis and a text-recognition check on a built-in picture (`--url …` or `--spawn`); what `install.sh` runs last |
 | `requirements.txt` | the tested package set: the lower bounds are guesses, only the versions listed in the header comment were verified |
 | `synth.py`, `synth_bench.py` | synthetic pictures with ground truth and their scoreboard (needs Pillow and DejaVu fonts) |

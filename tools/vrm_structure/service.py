@@ -20,6 +20,9 @@ whose Host header is not a loopback name. There is no login: start it on another
 trust. It logs counts and timings only, never image data, text or questions.
 One pixel analysis runs at a time; analyses of whole images queue (VRM_MAX_CONCURRENT, default 1: the vision model on
 a CPU takes one at a time anyway).
+
+For a monitor on another machine there is a second, read-only address (VRM_STATUS_HOST, off by default): GET /health and
+GET /status only, with a key per client (see status_listener.py and clients.py). The analysis itself stays on loopback.
 """
 
 import argparse
@@ -44,7 +47,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 # OpenCV refuses pictures above this many pixels (read when OpenCV first decodes something)
 os.environ.setdefault("OPENCV_IO_MAX_IMAGE_PIXELS", str(100_000_000))
 
-from . import REPORT_FORMAT, engine, store  # noqa: E402
+from . import REPORT_FORMAT, engine, status_listener, store  # noqa: E402
 
 log = logging.getLogger("vrm_structure")
 
@@ -325,6 +328,16 @@ def _host_name(host: str) -> str:
     return host.split(":")[0]
 
 
+def health_payload() -> Dict[str, Any]:
+    return {
+        "ok": True,
+        "service": "vrm-vision",
+        "protocol": PROTOCOL,
+        "version": engine.version(),
+        "features": features(),
+    }
+
+
 def status_payload() -> Dict[str, Any]:
     ms = list(STATE.recent_ms)
     try:
@@ -452,16 +465,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         path = self.path.split("?")[0]
         if path == "/health":
-            self._send(
-                200,
-                {
-                    "ok": True,
-                    "service": "vrm-vision",
-                    "protocol": PROTOCOL,
-                    "version": engine.version(),
-                    "features": features(),
-                },
-            )
+            self._send(200, health_payload())
         elif path == "/status":
             self._send(200, status_payload())
         elif path == "/":
@@ -583,6 +587,32 @@ def open_store() -> store.BlockStore:
     )
 
 
+def start_status_listener() -> Optional[status_listener.Listener]:
+    """The read-only second address, when VRM_STATUS_HOST is set (VRM_STATUS_PORT, VRM_STATUS_CLIENTS); None when it is off.
+    A bad setting never stops the service: the address just stays off and one line says why.
+    """
+    host = (os.environ.get("VRM_STATUS_HOST") or "").strip()
+    if not host:
+        return None
+    try:
+        port = int(os.environ.get("VRM_STATUS_PORT") or status_listener.DEFAULT_PORT)
+        if not 0 <= port <= 65535:
+            raise ValueError
+    except ValueError:
+        log.warning(
+            "vrm-vision: VRM_STATUS_PORT is not a port number; the status address stays off"
+        )
+        return None
+    clients = status_listener.Clients(
+        os.environ.get("VRM_STATUS_CLIENTS") or status_listener.DEFAULT_CLIENTS
+    )
+    lst = status_listener.Listener(
+        host, port, clients, health_payload, status_payload, STATE.count
+    )
+    lst.start()
+    return lst
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--host", default=os.environ.get("VRM_HOST", "127.0.0.1"))
@@ -598,10 +628,14 @@ def main() -> None:
         engine.version(),
         "stored on disk" if STATE.store.persistent else "kept in memory",
     )
+    status = start_status_listener()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        if status is not None:
+            status.stop()
 
 
 if __name__ == "__main__":

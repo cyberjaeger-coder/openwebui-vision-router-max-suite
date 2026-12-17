@@ -15,10 +15,12 @@ pipes/graph_followup_pipe.py                     experimental graph/diagram pipe
 tests/test_filter.py                             offline tests (fake Ollama on 127.0.0.1; a fake Vision Service for the filter side)
 tests/test_service.py                            offline tests of the service's whole-analysis endpoint and of filter + service together (needs only pydantic)
 tests/test_install.py                            offline tests of install.sh: the real script in a temp folder with stand-ins for systemctl, uv, useradd, curl
+tests/test_status.py                             offline tests of the read-only status address and of the client-key command (real sockets on 127.0.0.1)
 tests/test_structure.py, structure_images.py     offline tests of tools/vrm_structure (pictures drawn with OpenCV; skipped without numpy/OpenCV/scikit-image)
 tools/vrm_structure/                             the Vision Service and the pixel analysis behind it (see its README):
                                                    service.py (HTTP server, queue), engine.py (loads the filter file as the engine), store.py (SQLite store
-                                                   of finished analyses), selftest.py, fetch_models.py, requirements.txt (tested package set);
+                                                   of finished analyses), status_listener.py + clients.py (read-only second address with a key per client),
+                                                   selftest.py, fetch_models.py, requirements.txt (tested package set);
                                                    detect.py, tables.py, layers.py, report.py, ocr_engine.py (the analysis)
 install.sh                                       one-command installer of the service: private venv, models, systemd unit `vrm-vision`, self-test, rollback
 tools/ocr_blocks_prototype.py                    prototype only, not used by the filter: OCR text blocks with pixel coordinates
@@ -62,6 +64,10 @@ from `open_webui`.
    re-implement prompts, quality gate, retries or thinking handling in the service.
 10. **Secrets stay in Open WebUI.** Valves whose names contain `key`, `token`, `secret` or `password` are never sent to the service, and the
    service ignores them if they arrive anyway. Keep both sides in step when adding valves.
+11. **The status address is read-only and keyed.** `status_listener.py` serves `GET /health` and `GET /status` and nothing else (no analysis, no change, no
+   other method, no page), only with `Authorization: Bearer <key>`, one key per client, only the SHA-256 kept (`clients.py`). It is off unless
+   `VRM_STATUS_HOST` is set; never add a route there that does work or shows image data, text or questions, never log a key, and keep the refusal
+   counters (`status_refused`) and the 429 limit. The analysis address stays on loopback.
 
 ## Facts about Open WebUI the filter relies on (observed in 0.14.0; re-check after upgrades)
 

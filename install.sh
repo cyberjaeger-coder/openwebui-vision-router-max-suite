@@ -15,7 +15,10 @@ NAME="vrm-vision"
 REPO="${VRM_REPO:-cyberjaeger-coder/openwebui-vision-router-max-suite}"
 REF="${VRM_REF:-main}"
 DEFAULT_PORT=8791
+DEFAULT_STATUS_PORT=8792
 PORT=""
+STATUS_HOST=""
+STATUS_PORT=""
 DRY=0
 UNINSTALL=0
 PURGE=0
@@ -42,6 +45,9 @@ Options:
   --prefix DIR       where the program goes                 (default /opt/vrm-vision)
   --state-dir DIR    where stored analyses are kept         (default /var/lib/vrm-vision)
   --port N           port on 127.0.0.1                      (default 8791)
+  --status-host ADDR a second, read-only address for monitors on other machines (GET /health and /status, a key per
+                     client; off unless given; see the README of tools/vrm_structure)
+  --status-port N    its port                               (default 8792)
   --user NAME        account the service runs as            (default vrm-vision, created when missing)
   --from DIR         install from this checkout instead of downloading
   --ref REF          branch, tag or commit to download      (default main; or set VRM_REF)
@@ -102,7 +108,7 @@ parse_args() {
       --purge) PURGE=1 ;;
       --no-systemd) SYSTEMD=0 ;;
       --print-unit) PRINT_UNIT=1 ;;
-      --prefix | --state-dir | --etc-dir | --unit-dir | --port | --user | --from | --ref | --repo | --python)
+      --prefix | --state-dir | --etc-dir | --unit-dir | --port | --status-host | --status-port | --user | --from | --ref | --repo | --python)
         [ $# -ge 2 ] || die "$1 needs a value"
         case "$1" in
           --prefix) PREFIX="$2" ;;
@@ -110,6 +116,8 @@ parse_args() {
           --etc-dir) ETC_DIR="$2" ;;
           --unit-dir) UNIT_DIR="$2" ;;
           --port) PORT="$2" ;;
+          --status-host) STATUS_HOST="$2" ;;
+          --status-port) STATUS_PORT="$2" ;;
           --user) SVC_USER="$2" ;;
           --from) FROM="$2" ;;
           --ref) REF="$2" ;;
@@ -131,6 +139,15 @@ parse_args() {
     "") ;;
     *[!0-9]*) die "--port must be a number" ;;
     *) [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || die "--port must be between 1 and 65535" ;;
+  esac
+  case "$STATUS_PORT" in
+    "") ;;
+    *[!0-9]*) die "--status-port must be a number" ;;
+    *) [ "$STATUS_PORT" -ge 1 ] && [ "$STATUS_PORT" -le 65535 ] || die "--status-port must be between 1 and 65535" ;;
+  esac
+  case "$STATUS_HOST" in
+    "") ;;
+    *[!A-Za-z0-9.:_-]*) die "--status-host must be an address or a name (letters, digits, dot, colon, dash, underscore)" ;;
   esac
 }
 
@@ -173,6 +190,18 @@ effective_port() { # the port the service will use: --port, else what the env fi
   printf '%s' "${p:-$DEFAULT_PORT}"
 }
 
+env_value() { # KEY: what the settings file sets it to (the last line that is not a comment), else nothing
+  { [ -f "$ENV_FILE" ] && sed -n "s/^$1=\(.*\)/\1/p" "$ENV_FILE" | tail -n 1; } || true
+}
+
+set_env() { # KEY VALUE: write it into the settings file, in place of a line (also a commented one) for that key
+  if grep -q "^#\?$1=" "$ENV_FILE"; then
+    sed -i "s|^#\?$1=.*|$1=$2|" "$ENV_FILE"
+  else
+    printf '%s=%s\n' "$1" "$2" >>"$ENV_FILE"
+  fi
+}
+
 render_unit() {
   cat <<EOF
 [Unit]
@@ -188,6 +217,7 @@ Environment=PYTHONPATH=${PREFIX}/app
 Environment=PYTHONUNBUFFERED=1
 Environment=VRM_OCR_MODELS=${PREFIX}/models
 Environment=VRM_STATE_DIR=${STATE_DIR}
+Environment=VRM_STATUS_CLIENTS=${ETC_DIR}/status-clients
 EnvironmentFile=-${ENV_FILE}
 ExecStart=${VENV_PY} -m vrm_structure.service
 Restart=on-failure
@@ -435,6 +465,8 @@ prepare_account() {
   fi
   if [ "$DRY" = 1 ]; then
     plan "write $ENV_FILE (settings of the service) unless it exists"
+    if [ -n "$STATUS_HOST" ]; then plan "set VRM_STATUS_HOST=$STATUS_HOST in $ENV_FILE"; fi
+    if [ -n "$STATUS_PORT" ]; then plan "set VRM_STATUS_PORT=$STATUS_PORT in $ENV_FILE"; fi
     return 0
   fi
   if [ ! -f "$ENV_FILE" ]; then
@@ -449,16 +481,21 @@ prepare_account() {
 #VRM_CACHE=off
 #VRM_CACHE_TTL_DAYS=30
 #VRM_CACHE_ENTRIES=3000
+# A second, read-only address for monitors on other machines (the SAMPO cockpit): GET /health and GET /status only, and only
+# with a client key. Off while VRM_STATUS_HOST is not set. Make a key per client with
+#   PYTHONPATH=$PREFIX/app $VENV_PY -m vrm_structure.clients add NAME
+# (clients are kept in VRM_STATUS_CLIENTS; adding or removing one needs no restart).
+#VRM_STATUS_HOST=192.168.1.10
+#VRM_STATUS_PORT=$DEFAULT_STATUS_PORT
+#VRM_STATUS_CLIENTS=$ETC_DIR/status-clients
 EOF
     chmod 0644 "$ENV_FILE"
   fi
   if [ -n "$PORT" ]; then # an explicit --port is written down, so that later runs and the unit agree
-    if grep -q '^#\?VRM_PORT=' "$ENV_FILE"; then
-      sed -i "s/^#\?VRM_PORT=.*/VRM_PORT=$PORT/" "$ENV_FILE"
-    else
-      printf 'VRM_PORT=%s\n' "$PORT" >>"$ENV_FILE"
-    fi
+    set_env VRM_PORT "$PORT"
   fi
+  if [ -n "$STATUS_HOST" ]; then set_env VRM_STATUS_HOST "$STATUS_HOST"; fi
+  if [ -n "$STATUS_PORT" ]; then set_env VRM_STATUS_PORT "$STATUS_PORT"; fi
 }
 
 switch_over() {
@@ -537,6 +574,10 @@ finish() {
   fi
   rm -rf "$PREFIX/app.prev"
   say "done: Vision Service $VERSION_TEXT is installed in $PREFIX"
+  local shost sport
+  shost="${STATUS_HOST:-$(env_value VRM_STATUS_HOST)}"
+  sport="${STATUS_PORT:-$(env_value VRM_STATUS_PORT)}"
+  sport="${sport:-$DEFAULT_STATUS_PORT}"
   if [ "$SYSTEMD" = 1 ]; then
     cat <<EOF
 
@@ -548,6 +589,12 @@ finish() {
     update        run this installer again
     remove        sudo $0 --uninstall      (add --purge to delete the stored analyses and the account too)
 EOF
+    if [ -n "$shost" ]; then
+      cat <<EOF
+    status address  http://$shost:$sport/status   read only, needs a client key. Make one per client:
+                    PYTHONPATH=$PREFIX/app $VENV_PY -m vrm_structure.clients add NAME
+EOF
+    fi
   else
     cat <<EOF
 
@@ -556,6 +603,12 @@ EOF
       $VENV_PY -m vrm_structure.service
   remove: $0 --uninstall
 EOF
+    if [ -n "$shost" ]; then
+      cat <<EOF
+  for the read-only status address add: VRM_STATUS_HOST=$shost VRM_STATUS_PORT=$sport VRM_STATUS_CLIENTS=$ETC_DIR/status-clients
+  and make a key per client: PYTHONPATH=$PREFIX/app $VENV_PY -m vrm_structure.clients --file $ETC_DIR/status-clients add NAME
+EOF
+    fi
   fi
 }
 

@@ -40,6 +40,17 @@ Minor release: the optional **Vision Service**. The filter finds it by itself an
     and the report says so; pictures above 100 megapixels are refused before they are decoded. Measured on one table
     picture: the same facts at 1672, 2000 and 2400 px; two of twelve arrow facts lost at 3000 px; at the full 5016 px it
     found 7 figures where 5 are right and peaked at 860 MB, with the guard it finds the 5 and peaks at 450 to 650 MB.
+- **A second, read-only address for monitors on other machines** (`status_listener.py`, `clients.py`, tests in `tests/test_status.py`; found
+  necessary when the SAMPO cockpit in its own container had to show the service, which listens on loopback only). Off unless
+  `VRM_STATUS_HOST` is set (`VRM_STATUS_PORT`, default 8792; `install.sh --status-host ADDR [--status-port N]`). It serves
+  `GET /health` and `GET /status` (the loopback JSON: counts, queue, timings, store size; no image data or text) and nothing else:
+  other paths 404, other methods 405, no analysis and no change possible through it. Every request needs `Authorization: Bearer <key>`,
+  one key per client: `python3 -m vrm_structure.clients add|list|remove NAME` keeps only the SHA-256 of a key in
+  `VRM_STATUS_CLIENTS` (default `/etc/vrm-vision/status-clients`, read again whenever it changes, so no restart to add or remove a
+  client; the key is printed once). A client address refused 30 times in a minute is answered 429 for the rest of it; refusals and
+  served requests are counted in `/status` (`status_refused`, `status_requests`); the log gets one line at start and at most one a minute
+  about refusals, with a count and never a key. A busy or not yet existing address is retried every 30 s without holding up the service.
+  The unit gets `Environment=VRM_STATUS_CLIENTS=<etc dir>/status-clients`.
 - **`install.sh`**: one command installs, updates or removes the service (`--dry-run`, `--no-systemd`, `--prefix`,
   `--state-dir`, `--port`, `--from`, `--ref`, `--uninstall`, `--purge`). It builds a private Python environment (about
   550 MB, nothing in the system Python or in Open WebUI changes), downloads the OCR models (13 MB, SHA-256 verified),
@@ -52,9 +63,9 @@ Minor release: the optional **Vision Service**. The filter finds it by itself an
 - **Valves**: `vision_service_url` (default `auto`; `off`, or a web address that is always used and whose failures are
   reported), `vision_service_timeout_s` (900), `structure_timeout_s` (60), `structure_max_crops` (3),
   `structure_max_chars` (12000), `structure_crop_prompt`.
-- Tests: 179 in total, all passing in the system Python and in a fresh environment with the newest packages (77 in 0.5.2, 19 for the pixel analysis added with it before this release, and: `tests/test_service.py` (14: the service endpoints and the filter together with it),
+- Tests: 213 in total, all passing in the system Python and in a fresh environment with the newest packages (77 in 0.5.2, 19 for the pixel analysis added with it before this release, and: `tests/test_service.py` (14: the service endpoints and the filter together with it),
   `tests/test_install.py` (28: the real `install.sh` runs in a temporary folder with stand-ins for systemctl, uv, setpriv, useradd and
-  curl; three of them use the real `setpriv` when run as root), 24 more for the filter's use of the service in `tests/test_filter.py`, 4 for the speed helpers below, 5 for the benchmark helper `tools/bench/ab_eyes.py`, 6 for the full texts and the store key, 2 for the installer without `HOME`).
+  curl; three of them use the real `setpriv` when run as root), 24 more for the filter's use of the service in `tests/test_filter.py`, 4 for the speed helpers below, 5 for the benchmark helper `tools/bench/ab_eyes.py`, 6 for the full texts and the store key, 2 for the installer without `HOME`, 28 for the status address and the key command, 6 for the installer's status options).
 
 ### Changed
 - **Speed of the pixel analysis under NumPy 2.5.5.** That release needs about 17 times longer than 2.5.3 for a maximum over the
