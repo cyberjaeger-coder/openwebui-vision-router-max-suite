@@ -142,6 +142,9 @@ set_defaults() {
     UNIT_DIR="${UNIT_DIR:-/etc/systemd/system}"
     SVC_USER="${SVC_USER:-vrm-vision}"
   else
+    if [ -z "${HOME:-}" ] && { [ -z "$PREFIX" ] || [ -z "$STATE_DIR" ] || [ -z "$ETC_DIR" ]; }; then
+      die "HOME is not set, so the default folders cannot be chosen: set HOME, or give --prefix, --state-dir and --etc-dir"
+    fi
     PREFIX="${PREFIX:-${XDG_DATA_HOME:-$HOME/.local/share}/vrm-vision}"
     STATE_DIR="${STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/vrm-vision}"
     ETC_DIR="${ETC_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/vrm-vision}"
@@ -315,7 +318,7 @@ preflight() {
   fi
   USE_UV=""
   local c
-  for c in "$(command -v uv 2>/dev/null || true)" "$HOME/.local/bin/uv" /root/.local/bin/uv /usr/local/bin/uv; do
+  for c in "$(command -v uv 2>/dev/null || true)" "${HOME:-/nonexistent}/.local/bin/uv" /root/.local/bin/uv /usr/local/bin/uv; do
     if [ -n "$c" ] && [ -x "$c" ]; then
       USE_UV="$c"
       break

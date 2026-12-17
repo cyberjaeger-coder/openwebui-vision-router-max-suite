@@ -104,7 +104,11 @@ class InstallCase(unittest.TestCase):
         )
         env.pop("VRM_REF", None)
         env.pop("VRM_REPO", None)
-        env.update(extra)
+        env.update({k: v for k, v in extra.items() if v is not None})
+        for name in [k for k, v in extra.items() if v is None]:
+            env.pop(
+                name, None
+            )  # HOME=None: the variable is not set at all (a systemd unit, cron)
         return env
 
     def install(self, *args, script=INSTALL, **env):
@@ -529,6 +533,31 @@ class RealUnprivilegedCheck(InstallCase):
         self.assertFalse(os.path.islink(venv_python), "a Python of its own now")
         with open(self.target) as fh:  # nothing was written through the old link
             self.assertEqual(fh.read(), "#!/bin/sh\nexit 0\n")
+
+
+class MinimalEnvironment(InstallCase):
+    """A transient systemd unit or a cron job has no HOME; the installer runs with `set -u`."""
+
+    def test_a_missing_home_does_not_stop_the_installer(self):
+        rc, out = self.install("--no-systemd", HOME=None)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("unbound variable", out)
+        self.assertTrue(os.path.isdir(os.path.join(self.opt, "app")))
+
+    @unittest.skipIf(IS_ROOT, "root uses system folders and never looks at HOME")
+    def test_without_home_the_default_folders_are_refused_with_the_way_out(self):
+        p = subprocess.run(
+            ["bash", INSTALL, "--dry-run", "--no-systemd", "--from", REPO],
+            env=self.env(HOME=None),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertNotEqual(p.returncode, 0)
+        out = p.stdout + p.stderr
+        self.assertIn("HOME is not set", out)
+        self.assertIn("--prefix", out)
+        self.assertNotIn("unbound variable", out)
 
 
 class FolderSafety(InstallCase):

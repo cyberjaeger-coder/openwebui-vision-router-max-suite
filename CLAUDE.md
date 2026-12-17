@@ -127,6 +127,13 @@ from `open_webui`.
 5. Privacy: the store holds the text of finished analyses (not the pictures) for 30 days in `/var/lib/vrm-vision` (mode 0600). `VRM_CACHE=off` in
    `/etc/vrm-vision/vrm-vision.env` keeps them in memory only. The service never writes message text or image data to its log.
 
+6. Update an installed service (done 2026-12-17 for the `FULL TEXT` report): run the installer again with `--ref <full commit id>` (get `install.sh`
+   from `raw.githubusercontent.com/<repo>/<commit id>/install.sh`, compare its checksum, then `--dry-run` first). It reuses the environment and
+   the models, stops the unit for a few seconds, swaps `app` for the new copy (the old one stays as `app.prev`), runs the self-test and puts the
+   old version back when that fails; the whole run took about 10 s. A repeated picture is answered from the store in about 1 ms afterwards;
+   stored analyses made with another `REPORT_FORMAT` are simply not found. The installer needs no `HOME` since the fix of the same day, so it
+   also runs from a transient unit (`systemd-run --collect --unit=… -p StandardOutput=file:/tmp/x.log …`), which survives a lost console.
+
 ## Release checklist (see `VERSIONING.md`)
 
 1. Bump `VERSION` and the `version:` header in the filter **and both pipes**.

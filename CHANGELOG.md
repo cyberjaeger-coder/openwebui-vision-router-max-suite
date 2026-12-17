@@ -52,9 +52,9 @@ Minor release: the optional **Vision Service**. The filter finds it by itself an
 - **Valves**: `vision_service_url` (default `auto`; `off`, or a web address that is always used and whose failures are
   reported), `vision_service_timeout_s` (900), `structure_timeout_s` (60), `structure_max_crops` (3),
   `structure_max_chars` (12000), `structure_crop_prompt`.
-- Tests: 166 in total, all passing in the system Python and in a fresh environment with the newest packages (77 in 0.5.2, 19 for the pixel analysis added with it before this release, and: `tests/test_service.py` (14: the service endpoints and the filter together with it),
+- Tests: 179 in total, all passing in the system Python and in a fresh environment with the newest packages (77 in 0.5.2, 19 for the pixel analysis added with it before this release, and: `tests/test_service.py` (14: the service endpoints and the filter together with it),
   `tests/test_install.py` (28: the real `install.sh` runs in a temporary folder with stand-ins for systemctl, uv, setpriv, useradd and
-  curl; three of them use the real `setpriv` when run as root), 24 more for the filter's use of the service in `tests/test_filter.py`, 4 for the speed helpers below).
+  curl; three of them use the real `setpriv` when run as root), 24 more for the filter's use of the service in `tests/test_filter.py`, 4 for the speed helpers below, 5 for the benchmark helper `tools/bench/ab_eyes.py`, 6 for the full texts and the store key, 2 for the installer without `HOME`).
 
 ### Changed
 - **Speed of the pixel analysis under NumPy 2.5.5.** That release needs about 17 times longer than 2.5.3 for a maximum over the
@@ -98,6 +98,11 @@ Minor release: the optional **Vision Service**. The filter finds it by itself an
 - The closing message of a failed run no longer says only that the files under the program folder stay: it names the account
   and the two folders that stay as well, and the command that removes all of it (`--uninstall --purge`).
 - Six tests for this; run against the previous `install.sh`, all six fail.
+- **`install.sh` without a `HOME` variable** (found while updating the live service from a transient systemd unit, 2026-12-17: the
+  script stopped at once with "HOME: unbound variable", before changing anything, because it runs with `set -u` and looked
+  for `uv` in `$HOME/.local/bin`). A missing `HOME` is now no problem for root, and for another account the installer says
+  "HOME is not set, so the default folders cannot be chosen: set HOME, or give --prefix, --state-dir and --etc-dir". Two tests
+  (the first fails against the previous script).
 
 ### Known
 - `multi_image_strategy = block` does not use the service.
