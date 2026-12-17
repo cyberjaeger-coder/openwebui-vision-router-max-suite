@@ -19,7 +19,7 @@ def figure_regions(bgr, boxes, lines, edges_dbg_ink=None, min_ink=2500):
     """Picture-like regions: thick, compact clusters of ink that are neither boxes, text nor thin connectors."""
     h, w = bgr.shape[:2]
     bg = detect.page_bg(bgr)
-    ink = np.abs(bgr.astype(np.int16) - bg.astype(np.int16)).max(axis=2) > 14
+    ink = detect.chan_max(np.abs(bgr.astype(np.int16) - bg.astype(np.int16))) > 14
     for l in lines:
         ink[
             max(0, int(l["y0"]) - 1) : int(l["y1"]) + 2,
@@ -215,6 +215,42 @@ def tree_lines(boxes, edges, skip_ids):
     return lines
 
 
+def figure_fact_lines(f):
+    """The exact facts about the arrows and lines inside one picture region, one line each."""
+    out = []
+    if f["arrows"]:
+        for lk in f["links"]:
+            a, l = lk["arrow"], lk["line"]
+            tgt = (
+                f"; its tip touches a {l['kind']} vertical line at x={l['x']}"
+                if l
+                else "; no line next to its tip"
+            )
+            out.append(
+                f"  - block arrow labelled \"{a['label']}\", {a['color']}, points {a['direction']}{tgt}"
+            )
+    for l in f["lines"]:
+        out.append(
+            f"  - {l['kind']} vertical line at x={l['x']} from y={l['y0']} to y={l['y1']}"
+        )
+    return out
+
+
+def figure_text(f):
+    """Header and facts of one picture region, as lines."""
+    x0, y0, x1, y1 = f["bbox"]
+    beside = (
+        f" - it sits to the right of table row {f['beside_table_row']}"
+        if f.get("beside_table_row")
+        else ""
+    )
+    head = (
+        f"FIGURE {f['id']} at x{x0}-{x1} y{y0}-{y1}{beside} "
+        "(a drawing or picture; cut out as a separate crop for the vision model):"
+    )
+    return [head] + figure_fact_lines(f)
+
+
 def render(info):
     boxes = info["boxes"]
     byid = {b["id"]: b for b in boxes}
@@ -281,31 +317,8 @@ def render(info):
                 f"  [{b['id']}] x{b['bbox'][0]}-{b['bbox'][2]} y{b['bbox'][1]}-{b['bbox'][3]} \"{clip(b['text'], 90)}\""
             )
     for f in info["figures"]:
-        x0, y0, x1, y1 = f["bbox"]
         out.append("")
-        beside = (
-            f" - it sits to the right of table row {f['beside_table_row']}"
-            if f.get("beside_table_row")
-            else ""
-        )
-        out.append(
-            f"FIGURE {f['id']} at x{x0}-{x1} y{y0}-{y1}{beside} (a drawing or picture; cut out as a separate crop for the vision model):"
-        )
-        if f["arrows"]:
-            for lk in f["links"]:
-                a, l = lk["arrow"], lk["line"]
-                tgt = (
-                    f"; its tip touches a {l['kind']} vertical line at x={l['x']}"
-                    if l
-                    else "; no line next to its tip"
-                )
-                out.append(
-                    f"  - block arrow labelled \"{a['label']}\", {a['color']}, points {a['direction']}{tgt}"
-                )
-        for l in f["lines"]:
-            out.append(
-                f"  - {l['kind']} vertical line at x={l['x']} from y={l['y0']} to y={l['y1']}"
-            )
+        out += figure_text(f)
     in_fig = {id(lk["arrow"]) for f in info["figures"] for lk in f["links"]}
     orphans = [lk for lk in info.get("links", []) if id(lk["arrow"]) not in in_fig]
     if orphans:

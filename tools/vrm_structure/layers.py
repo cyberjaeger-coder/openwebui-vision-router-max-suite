@@ -187,7 +187,7 @@ def find_columns(bgr, boxes, skip_ids=(), explicit_edges=(), max_gap=45, min_mem
             ) // 2
             strip = bgr[gy0:gy1, max(0, cx - 25) : cx + 25].astype(np.int16)
             ink = (
-                (np.abs(strip - bg.astype(np.int16)).max(axis=2) > 28).mean()
+                (detect.chan_max(np.abs(strip - bg.astype(np.int16))) > 28).mean()
                 if strip.size
                 else 0
             )
@@ -237,7 +237,8 @@ def find_columns(bgr, boxes, skip_ids=(), explicit_edges=(), max_gap=45, min_mem
 # ---------------------------------------------------------------- flat-colour components, block arrows
 def flat_components(bgr, tol=10, min_area=500, max_area=40000, skip_mask=None):
     h, w = bgr.shape[:2]
-    mx = bgr.max(axis=2)
+    mx = detect.chan_max(bgr)
+    bgr16 = bgr.astype(np.int16)
     cand = (~detect.bg_mask(bgr, 9)) & (mx > 80)
     if skip_mask is not None:
         cand &= ~skip_mask
@@ -255,9 +256,9 @@ def flat_components(bgr, tol=10, min_area=500, max_area=40000, skip_mask=None):
         sel = (key == keys[idx]) & cand & ~used
         if sel.sum() < min_area * 0.4:
             continue
-        mean = bgr[sel].reshape(-1, 3).mean(axis=0)
+        mean = detect.mean_color(bgr, sel)
         mask = (
-            (np.abs(bgr.astype(np.int16) - mean.astype(np.int16)).max(axis=2) <= tol)
+            (detect.chan_max(np.abs(bgr16 - mean.astype(np.int16))) <= tol)
             & ~used
             & cand
         ).astype(np.uint8)
@@ -275,8 +276,10 @@ def flat_components(bgr, tol=10, min_area=500, max_area=40000, skip_mask=None):
             filled = detect.fill_holes(closed) > 0
             used[y : y + bh, x : x + bw] |= filled
             inner = cv2.erode(filled.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
-            dark = int((inner & (bgr[y : y + bh, x : x + bw].max(axis=2) < 110)).sum())
-            own = bgr[y : y + bh, x : x + bw][comp > 0].mean(axis=0)
+            dark = int(
+                (inner & (detect.chan_max(bgr[y : y + bh, x : x + bw]) < 110)).sum()
+            )
+            own = detect.mean_color(bgr[y : y + bh, x : x + bw], comp > 0)
             out.append(
                 dict(
                     bbox=[int(x), int(y), int(x + bw), int(y + bh)],
@@ -320,7 +323,7 @@ def read_letter(bgr, bbox, mask):
     """Letter inside a labelled block: OCR of the glyph (black pixels, away from the silhouette's border), upscaled on white."""
     x0, y0, x1, y1 = bbox
     crop = bgr[y0:y1, x0:x1]
-    glyph = crop.max(axis=2) < 50
+    glyph = detect.chan_max(crop) < 50
     glyph[:4, :] = glyph[-4:, :] = False
     glyph[:, :4] = glyph[:, -4:] = False
     ys, xs = np.where(glyph)
@@ -372,7 +375,7 @@ def block_arrows(bgr, lines, skip_boxes=()):
 # ---------------------------------------------------------------- vertical lines (solid and dashed)
 def vertical_lines(bgr, ignore_boxes=(), dark=70):
     h, w = bgr.shape[:2]
-    m = (bgr.max(axis=2) < dark).astype(np.uint8)
+    m = (detect.chan_max(bgr) < dark).astype(np.uint8)
     for x0, y0, x1, y1 in ignore_boxes:
         m[max(0, y0 - 2) : y1 + 3, max(0, x0 - 2) : x1 + 3] = 0
     n, lab, st, _ = cv2.connectedComponentsWithStats(m, connectivity=8)

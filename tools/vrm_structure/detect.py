@@ -70,17 +70,42 @@ def fill_holes(mask):
     return mask | cv2.bitwise_not(ff)[1:-1, 1:-1]
 
 
+def chan_max(a):
+    """Maximum over the last axis (the three colour channels) of an H x W x 3 array: the values of ``a.max(axis=2)``.
+
+    NumPy 2.5.5 needs about 17 times longer for that reduction over a short axis than 2.5.3 did (107 ms against 6 ms for
+    a 3.8 megapixel picture; 22 s instead of 8 s for the analysis of one large table photo). Two ``np.maximum`` calls on
+    the planes take 4 ms in both, whatever the NumPy version.
+    """
+    return np.maximum(np.maximum(a[..., 0], a[..., 1]), a[..., 2])
+
+
+def mean_color(bgr, mask):
+    """Mean B, G, R of the pixels where ``mask`` is true: the very numbers that ``bgr[mask].reshape(-1, 3).mean(axis=0)``
+    gave (NaN for an empty selection), without copying the pixels, and quick in every NumPy version.
+
+    ``cv2.mean`` multiplies by 1/count, which differs from NumPy's division in the last bit and would turn an exact 255.0
+    into 254.99999999999997 (255 into 254 once the callers truncate it), so the whole-number sums are recovered from it
+    and divided as NumPy does."""
+    sel = mask.astype(np.uint8)
+    n = cv2.countNonZero(sel)
+    if n == 0:
+        return np.full(3, np.nan)
+    sums = np.round(np.array(cv2.mean(bgr, mask=sel)[:3]) * n)
+    return sums / n
+
+
 def page_bg(bgr):
     q = (bgr // 4).astype(np.int32)
     key = q[..., 0] * 4096 + q[..., 1] * 64 + q[..., 2]
     keys, counts = np.unique(key, return_counts=True)
     k = keys[np.argmax(counts)]
-    return bgr[key == k].reshape(-1, 3).mean(axis=0)
+    return mean_color(bgr, key == k)
 
 
 def bg_mask(bgr, tol=7):
     bg = page_bg(bgr)
-    return np.abs(bgr.astype(np.int16) - bg.astype(np.int16)).max(axis=2) <= tol
+    return chan_max(np.abs(bgr.astype(np.int16) - bg.astype(np.int16))) <= tol
 
 
 def white_boxes(bgr, min_area=1500, min_fill=0.80):
@@ -117,7 +142,8 @@ def white_boxes(bgr, min_area=1500, min_fill=0.80):
 
 def color_boxes(bgr, min_area=1500, tol=14, min_solid=0.45, min_fill=0.75):
     h, w = bgr.shape[:2]
-    mx = bgr.max(axis=2)
+    mx = chan_max(bgr)
+    bgr16 = bgr.astype(np.int16)
     cand = (~bg_mask(bgr, 9)) & (mx > 80)
     key = (
         (bgr[..., 0] // 8).astype(np.int32) * 1024
@@ -133,11 +159,9 @@ def color_boxes(bgr, min_area=1500, tol=14, min_solid=0.45, min_fill=0.75):
         sel = (key == keys[idx]) & cand & ~used
         if sel.sum() < min_area * 0.4:
             continue
-        mean = bgr[sel].reshape(-1, 3).mean(axis=0)
+        mean = mean_color(bgr, sel)
         mask = (
-            (np.abs(bgr.astype(np.int16) - mean.astype(np.int16)).max(axis=2) <= tol)
-            & ~used
-            & cand
+            (chan_max(np.abs(bgr16 - mean.astype(np.int16))) <= tol) & ~used & cand
         ).astype(np.uint8)
         n, lab, st, _ = cv2.connectedComponentsWithStats(mask, connectivity=4)
         for i in range(1, n):
@@ -241,7 +265,7 @@ def detect_edges(bgr, boxes, lines, debug=None):
 
     h, w = bgr.shape[:2]
     bg = page_bg(bgr)
-    ink = np.abs(bgr.astype(np.int16) - bg.astype(np.int16)).max(axis=2) > 28
+    ink = chan_max(np.abs(bgr.astype(np.int16) - bg.astype(np.int16))) > 28
     for l in lines:
         # OCR often reads an arrowhead as a bullet or a symbol: such tiny symbol-only "text" must not erase the ink
         if (

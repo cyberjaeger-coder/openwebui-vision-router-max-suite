@@ -1,0 +1,15 @@
+# What the Vision Service needs (installed into its own virtual environment by install.sh; nothing here touches Open WebUI).
+# Lower bounds are cautious guesses (the interfaces used are old and stable); only the set listed below was actually
+# tested. Upper bounds are the next major release, so that a later release that changes an interface cannot break an
+# installed service.
+# Tested together (2026-12-17, fresh install by install.sh): numpy 2.5.5, opencv-python-headless 5.1.0.95,
+# scikit-image 0.26.0, scipy 1.18.1, onnxruntime 1.32.0, rapidocr 3.10.1, pydantic 2.14.4, Pillow 13.0.0 on
+# Python 3.13: all tests pass and the synthetic benchmark gives the same 344 of 349 as with the versions of the day
+# before (numpy 2.5.3, opencv 5.0.0.93, onnxruntime 1.29.0, pydantic 2.13.5). The environment takes about 550 MB.
+numpy>=1.26,<3
+opencv-python-headless>=4.8,<6
+scikit-image>=0.22,<1
+onnxruntime>=1.17,<2
+rapidocr>=3.0,<4
+pydantic>=2.5,<3
+pillow>=10,<14
