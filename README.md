@@ -91,6 +91,9 @@ What the filter does with it:
 - The measured report goes to the text model under its own header, with the instruction to trust it over the vision
   model on positions, connections, table cells, arrows and lines. The `SUMMARY / DETAILS / OCR / UNCERTAINTY` headers
   of the vision analysis stay as they were.
+- The report ends with a section `FULL TEXT` that repeats, in full, every box text and free line that the outline above
+  it shows shortened (up to 1,200 characters per entry and 4,000 in all). Without it a long box text reached the text
+  model cut to about 60 characters. It stays last: the filter's `structure_max_chars` trim cuts the report from its end.
 - Up to `structure_max_crops` cut-out drawings per image go to the vision model one by one ("what does this drawing
   depict"), with the measured directions and line styles given as facts it must not contradict.
 - The service can also run the whole analysis (the filter file is its engine: prompts, quality gate, retries and the
@@ -107,6 +110,8 @@ How well it works, measured 2026-12-16 and -17 (the details and caveats are in
 344 of 349 checkable facts (98.6 %) on 32 synthetic pictures nobody tuned on, and 77 of 77 on three real Polish
 dental diagrams that were used while building it (in-sample). "98 %" means the share of *checkable structural facts*
 on those sets, not "98 % of everything a human reads"; real scans and photos will score lower.
+The `FULL TEXT` section matters for the words: on four real pictures with a known text of 350 words in all, the report
+carried 201 of those words before the section existed and 342 with it (counts only; the texts stay with the author).
 
 ---
 
@@ -275,7 +280,8 @@ What the installer does, in this order, and what it needs:
 | systemd unit | `/etc/systemd/system/vrm-vision.service` |
 
 `--no-systemd` installs under your own account and prints the command that starts the service; `--prefix`,
-`--state-dir`, `--port` and `--user` change the defaults. `--status-host ADDR` (and `--status-port N`) switch on a second,
+`--state-dir`, `--port` and `--user` change the defaults. `--status-host ADDR` (and `--status-port N`; in the settings file
+they are `VRM_STATUS_HOST` and `VRM_STATUS_PORT`) switch on a second,
 read-only address for a monitor on another machine: `GET /health` and `GET /status` only, with a key per client made by
 `python3 -m vrm_structure.clients add NAME` (see `tools/vrm_structure/README.md`); it is off unless you ask for it. Remove it with `sudo ./install.sh --uninstall` (stored analyses
 stay; `--purge` removes them and the account as well). Check it with `curl http://127.0.0.1:8791/health` or by opening
@@ -544,7 +550,8 @@ and `pydantic`; a tiny fake Ollama server runs on `127.0.0.1`.
 python3 -m unittest discover -s tests -v
 ```
 
-That covers the filter, the Vision Service endpoints (with a fake vision model and a canned pixel analysis) and
+That covers the filter, the Vision Service endpoints (with a fake vision model and a canned pixel analysis), the
+read-only status address with its client keys (real sockets on 127.0.0.1), the benchmark helpers in `tools/bench/` and
 `install.sh` (the real script runs in a temporary folder with stand-ins for `systemctl`, `uv`, `useradd` and `curl`;
 nothing is downloaded or installed). The tests of the pixel analysis itself (`tests/test_structure.py`) draw their own
 pictures and need numpy, OpenCV and scikit-image: `pip install -r tools/vrm_structure/requirements.txt` (without them that
@@ -559,8 +566,12 @@ See [`CLAUDE.md`](CLAUDE.md) for the release checklist, design rules and the imp
 filters/   openwebui-vision-router-max-filter.py
 pipes/     vision_followup_pipe.py, graph_followup_pipe.py
 tools/     vrm_structure/   the Vision Service and the pixel analysis behind it (its own README)
+           bench/           ab_think.py and ab_eyes.py: A/B runs of the vision model's thinking, and of vision and OCR
+                            models, on the same pictures through the Vision Service
+           ocr_blocks_prototype.py   prototype only, not used by the filter
 install.sh                  installs, updates or removes the Vision Service
-tests/     test_filter.py, test_service.py, test_install.py, test_structure.py (+ structure_images.py)
+tests/     test_filter.py, test_service.py, test_install.py, test_status.py, test_bench.py,
+           test_structure.py (+ structure_images.py)
 dist/      RELEASE_INFO.txt
 CHANGELOG.md  CLAUDE.md  LICENSE  NOTICE  README.md  VERSION  VERSIONING.md
 ```
