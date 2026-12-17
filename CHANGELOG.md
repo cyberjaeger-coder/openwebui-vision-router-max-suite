@@ -52,7 +52,7 @@ Minor release: the optional **Vision Service**. The filter finds it by itself an
 - **Valves**: `vision_service_url` (default `auto`; `off`, or a web address that is always used and whose failures are
   reported), `vision_service_timeout_s` (900), `structure_timeout_s` (60), `structure_max_crops` (3),
   `structure_max_chars` (12000), `structure_crop_prompt`.
-- Tests: 160 in total (77 in 0.5.2, 19 for the pixel analysis added with it before this release, and: `tests/test_service.py` (14: the service endpoints and the filter together with it),
+- Tests: 160 in total, all passing in the system Python and in a fresh environment with the newest packages (77 in 0.5.2, 19 for the pixel analysis added with it before this release, and: `tests/test_service.py` (14: the service endpoints and the filter together with it),
   `tests/test_install.py` (22: the real `install.sh` runs in a temporary folder with stand-ins for systemctl, uv, useradd and
   curl), 24 more for the filter's use of the service in `tests/test_filter.py`, 4 for the speed helpers below).
 
@@ -61,7 +61,8 @@ Minor release: the optional **Vision Service**. The filter finds it by itself an
   colour axis of a picture (`array.max(axis=2)`) and for the mean of selected pixels (107 ms against 6 ms for 3.8 megapixels), which
   made the analysis of one large picture take 22 s instead of 8 s, with identical results. `detect.chan_max` and `detect.mean_color`
   return exactly the same numbers through calls that are fast in every NumPy version; on 28 test pictures the reports are
-  identical before and after (same hashes), and the total time went from 398 s to 207 s with the same packages. Four tests prove
+  identical before and after (same hashes), and the total time went from 398 s to 205 s with the same packages (the largest, a
+  5016 x 3276 picture analysed unguarded: 100 s to 43 s; the first run was slowed a little by other work on the machine). Four tests prove
   the equality (including the last bit of the mean, which a plain `cv2.mean` gets wrong) and keep the slow call out of the package.
 - The filter asks for the service by itself (`vision_service_url` = `auto`). Without a service nothing changes: one
   `GET /health` per minute at most, an INFO line in the log, no note to the model. A service that answered once is
