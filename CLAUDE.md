@@ -179,8 +179,11 @@ from `open_webui`.
 
 6. Update an installed service (done 2026-12-17 for the `FULL TEXT` report): run the installer again with `--ref <full commit id>` (get `install.sh`
    from `raw.githubusercontent.com/<repo>/<commit id>/install.sh`, compare its checksum, then `--dry-run` first). It reuses the environment and
-   the models, stops the unit for a few seconds, swaps `app` for the new copy (the old one stays as `app.prev`), runs the self-test and puts the
-   old version back when that fails; the whole run took about 10 s. A repeated picture is answered from the store in about 1 ms afterwards;
+   the models, stops the unit for a few seconds, swaps `app` for the new copy (the old one waits as `app.prev` while the self-test runs and is
+   **deleted by `finish()` once it has passed**, so copy the old `app` folder away first if you want a way back), runs the self-test and puts the
+   old version back when that fails; the whole run took about 10 s (again on 2026-12-17 at 19:08 for the small-letters fix, 0.7.0: a dry run of
+   22 lines, the real run from a transient unit, the unit active again after a few seconds, unit file and env file byte-identical afterwards).
+   A repeated picture is answered from the store in about 1 ms afterwards;
    stored analyses made with another `REPORT_FORMAT` are simply not found. The installer needs no `HOME` since the fix of the same day, so it
    also runs from a transient unit (`systemd-run --collect --unit=… -p StandardOutput=file:/tmp/x.log …`), which survives a lost console.
 
@@ -192,7 +195,11 @@ from `open_webui`.
    `{id, name, content, meta: {description}, access_control: {}}` (private to the creator).
 3. Verify with a picture that has small text: ask for it, the model should call `look_at_image` with a region; the result starts `LOOK RESULT (IMAGE 1, cut-out …`.
    A chat without a picture must answer `LOOK FAILED: no picture of this chat is available`. First live run 2026-12-17: a serial plate misread in the whole-picture
-   pass was read right by the cut-out look; a later text-only question about the legend was answered from a second look.
+   pass was read right by the cut-out look; a later text-only question about the legend was answered from a second look. Second live run 2026-12-17,
+   19:13 to 19:17 (Vision Service 0.7.0, the tool file that asks for English questions, Qwen4 Plain, one phone photo of a console screen with 799 known
+   tokens; counts only): the first answer made 2 looks on its own (top regions, questions in English, about 2.5 s each) and held 675 of the 799 tokens
+   (84.5 %; the pixel report alone 64.6 %); a follow-up about the four bottom lines made 1 look and held 25 of the 29 tokens of those lines. A follow-up
+   with other words re-asks the vision model (`reasked=1`, 11.7 s here); only the same picture with the same question is answered from the cache.
 4. Rollback: delete the tool (the filter then only holds pictures in memory for nothing: set `look_enabled` off to stop that), or put the previous filter back.
 5. Privacy: pictures stay in RAM of the Open WebUI process only, per user and chat, 30 minutes, 64 MB in all; nothing on disk, nothing in the log.
    Known live weakness: the text model writes the question in the conversation language and the vision model answers such questions vaguely; the tool spec
