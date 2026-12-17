@@ -118,7 +118,10 @@ from `open_webui`.
    65534 through `setpriv` right after building the environment, and rebuilds a stale environment that fails the check.
 2. `curl http://127.0.0.1:8791/health` answers `"ok": true`; then deploy the filter file (steps above, valves untouched). `vision_service_url` stays `auto`.
 3. Verify: send an image to a text-only model; the log shows the `vision-router:` line and a service line; the answer reflects table cells/arrows
-   correctly; send the same image again: the service answers from its store (`/status` counts a hit). Restart Open WebUI and ask again: still a hit.
+   correctly (first live run, 2026-12-17: 4 of 4 answers right on a table with merged headings, 10.5 s through the service). Send the same image again:
+   the filter answers from its **own in-process cache** (log `cache_hits=1`), the service is not asked and `/status` shows no store hit. The service's store
+   answers only when that cache misses: after an Open WebUI restart (the cache is memory only), with another client, or after the cache entry expired or was
+   evicted. So to see `/status` count a hit, restart Open WebUI and ask again.
 4. Rollback: `sudo ./install.sh --uninstall` (stored analyses stay unless `--purge`); with `auto` the filter then works alone by itself. The filter file
    can be rolled back independently (a 0.5.x filter simply never looks for the service).
 5. Privacy: the store holds the text of finished analyses (not the pictures) for 30 days in `/var/lib/vrm-vision` (mode 0600). `VRM_CACHE=off` in
