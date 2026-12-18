@@ -154,6 +154,13 @@ from `open_webui`.
    `vision-router: … current=1 …` and then `… history=1 …`. Also send one picture above 1 MB: the log shows
    `vision-router: shrank an image …` and the analysis succeeds.
 5. Rollback: paste the previous file back and save. Keep a copy of the old code before editing.
+6. API route (used 2026-12-18 for the re-ask rule, so that the 150 kB file need not be typed anywhere): first copy the old code to a file
+   (read-only `select content from function where id='dynamic_vision_router_max'` on the Open WebUI database). Then, in a browser tab signed in to
+   Open WebUI as admin, `fetch` the new file from `raw.githubusercontent.com/<repo>/<full commit id>/filters/openwebui-vision-router-max-filter.py` (CORS allows it),
+   take `name` and `meta` from `GET /api/v1/functions/id/dynamic_vision_router_max` and `POST /api/v1/functions/id/dynamic_vision_router_max/update` with
+   `{id, name, content, meta}`. Afterwards check that `is_active`, `is_global` and the saved valves (`/valves`) are unchanged and that the stored content
+   equals the fetched text. A request that sends `"thanks"` after a picture must log `reask_skip=trivial`. Open WebUI's temporary chat ids (`local:...`) do not
+   work for test calls ("Temporary chat expired or unavailable"): test with a plain `/api/chat/completions` call (no chat id, so the look store stays off).
 
 ### Deploying the Vision Service (0.6.0 and later; optional)
 
