@@ -224,6 +224,32 @@ _REGION_WORDS: Dict[frozenset, Tuple[float, float, float, float]] = {
 }
 # the first line of a structure report names the picture size that all its positions refer to
 _FRAME_RE = re.compile(r"image (\d{1,6})x(\d{1,6}) px, x to the right")
+# whole words (lower case) of messages that only thank, agree or greet, in English, Polish and Finnish; see _is_trivial_message
+_TRIVIAL_WORDS = frozenset("""
+    thanks thank thx ty tyvm cheers ok okay okey k kk alright fine good great nice cool perfect awesome wow yes yep yeah yea
+    no nope sure right got it understood noted lol haha hmm hm bye goodbye hi hello hey you very much so a lot all the for help
+    helps helpful that clear now i see makes sense again appreciate appreciated please
+    dzięki dzieki dziękuję dziekuje dziękujemy dobra dobrze super świetnie swietnie git fajnie spoko okej oki jasne rozumiem tak
+    nie aha cześć czesc hej pa dobranoc bardzo wielkie serdeczne za pomoc ci wam ślicznie slicznie pięknie pieknie już juz wiem
+    widzę widze mam proszę prosze dobry
+    kiitos kiitti kiitoksia selvä selva joo juu jep okei kyllä kylla ei hyvä hyva hienoa mahtavaa loistavaa ymmärrän ymmarran
+    ymmärsin moi hei heippa näkemiin nakemiin paljon kiva avusta avun selkeä selkea
+    """.split())
+
+
+def _is_trivial_message(text: str) -> bool:
+    """True for a short message that only thanks, agrees or greets ("thanks", "ok", "dzięki za pomoc", "kiitos").
+
+    Never when it has a question mark or a digit, and never when a single word is not on the list: a message like that
+    cannot ask about the picture, so looking at the picture again for it is wasted time.
+    """
+    s = (text or "").strip().lower()
+    if not s or "?" in s or re.search(r"\d", s):
+        return False
+    words = re.findall(r"[^\W\d_]+", s)
+    if not words:  # only emoji or punctuation ("👍", "!!")
+        return True
+    return len(words) <= 6 and all(w in _TRIVIAL_WORDS for w in words)
 
 
 def _bridge() -> Any:
@@ -759,6 +785,22 @@ class Filter:
         reask_window_turns: int = Field(
             default=4,
             description="Only images sent within the last N user messages are looked at again (keeps unrelated later questions from triggering vision passes).",
+        )
+        reask_with_look_tool: bool = Field(
+            default=False,
+            description=(
+                "Follow-ups without a new image: when the look_at_image tool is attached to the model (or switched on in the chat) "
+                "the model can look at the picture itself, only when it needs to, with one specific question about one part "
+                "(a few seconds), so the automatic look at the whole picture with the new question is skipped. The saved analysis is "
+                "still given to the model. True = do the automatic look as well."
+            ),
+        )
+        reask_skip_trivial: bool = Field(
+            default=True,
+            description=(
+                'Do not look at an earlier image again for a message that only thanks, agrees or greets ("thanks", "ok", '
+                '"dzięki", "kiitos"; never when it has a question mark). The saved analysis is still given to the model.'
+            ),
         )
         cache_max_entries: int = Field(
             default=64,
@@ -3444,15 +3486,25 @@ class Filter:
 
         # follow-up without a new image: which earlier images get looked at again
         reask_ords: set = set()
+        reask_skip = "none"  # why no earlier image is looked at again: look (the model has the look tool) or trivial
         if hist_items and not resolved.get(last_user):
-            n_reask = max(0, int(self.valves.reask_earlier_images))
-            window = max(0, int(self.valves.reask_window_turns))
-            for d in reversed(hist_items):
-                if len(reask_ords) >= n_reask:
-                    break
-                age = len(user_idx) - 1 - user_idx.index(d["idx"])
-                if age <= window:
-                    reask_ords.add(d["ord"])
+            if (
+                scope
+                and not self.valves.reask_with_look_tool
+                and self._look_attached(body, __model__, __metadata__)
+            ):
+                reask_skip = "look"  # the model looks again itself, when it needs to
+            elif self.valves.reask_skip_trivial and _is_trivial_message(user_text):
+                reask_skip = "trivial"  # "thanks", "ok": nothing to ask the picture
+            else:
+                n_reask = max(0, int(self.valves.reask_earlier_images))
+                window = max(0, int(self.valves.reask_window_turns))
+                for d in reversed(hist_items):
+                    if len(reask_ords) >= n_reask:
+                        break
+                    age = len(user_idx) - 1 - user_idx.index(d["idx"])
+                    if age <= window:
+                        reask_ords.add(d["ord"])
 
         hist: Optional[Dict[str, Any]] = None
         if hist_items:
@@ -3587,7 +3639,7 @@ class Filter:
         await st(final_status, done=True)
 
         log.info(
-            "vision-router: model=%s images=%d current=%d history=%d cache_hits=%d analyzed_now=%d errors=%d unreadable=%d reasked=%d",
+            "vision-router: model=%s images=%d current=%d history=%d cache_hits=%d analyzed_now=%d errors=%d unreadable=%d reasked=%d reask_skip=%s",
             (__model__ or {}).get("id") if isinstance(__model__, dict) else None,
             total_images,
             len(resolved.get(last_user, [])),
@@ -3597,6 +3649,7 @@ class Filter:
             (cur["errors"] if cur else 0) + (hist["errors"] if hist else 0),
             len(unreadable),
             hist["reasked"] if hist else 0,
+            reask_skip,
         )
         return body
 

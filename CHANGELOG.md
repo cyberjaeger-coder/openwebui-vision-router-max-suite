@@ -43,6 +43,16 @@ makes the answers better but is not required.
   defaults; no existing valve was renamed or removed.
 - `tests/test_look.py` (118 tests): store, scopes, region parsing, limits, hint, results, tool file, and the filter and the
   fake vision model and Vision Service working together.
+- **No needless look at an earlier picture on a follow-up** (2026-12-18, after the question why the router "runs again" on later
+  messages): a follow-up without a new image used to ask the vision model again with the new question for the newest earlier
+  picture (about 12 s on a CPU eye) within `reask_window_turns`, whatever was asked. Two cases now skip it, and the **saved
+  analysis still reaches the main model in both**:
+  - the look tool is available (attached to the model or switched on in the chat, the filter holds the pictures of this chat):
+    the model looks again itself when it needs to, with one specific question about one part (about 2.5 s); valve
+    `reask_with_look_tool` (default off) = do the automatic look as well;
+  - the message only thanks, agrees or greets ("thanks", "ok", "dzięki za pomoc", "kiitos", an emoji): valve `reask_skip_trivial`
+    (default on). Never with a question mark or a digit, at most six words, every word on a short English/Polish/Finnish list.
+  Without the tool and with a real question nothing changes. The per-request log line ends with `reask_skip=none|look|trivial`.
 - **Small letters and photographs** (`tools/vrm_structure/adjust.py`, Vision Service): when the first reading shows small letters
   (OCR boxes lower than 17 px, or lower than 28 px in a photograph or on a page of text, at least 8 lines read with confidence),
   the region that holds the text is read **again from an enlarged copy** (factor 1.25 to 3 in steps of 0.25, aimed at boxes of

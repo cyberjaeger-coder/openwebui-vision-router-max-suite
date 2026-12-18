@@ -278,7 +278,12 @@ from `open_webui`.
 - **Open WebUI front end (not investigated):** during live tests on 2026-12-16 the chat kept showing "Generowanie…" after the backend had finished; a page reload showed the answer.
 - **PDF pages as images** (rasterise, then analyse).
 - **Adaptive timeouts** from measured latency of the vision backend.
-- **Skip re-ask for trivial messages** ("thanks"), by heuristic or by letting the main model request it.
+- **Skip re-ask for trivial messages** ("thanks"): built 2026-12-18 as `reask_skip_trivial` (a short English/Polish/Finnish word list, never with a
+  question mark or a digit; `_is_trivial_message`). In the same change `reask_with_look_tool` (default off) skips the automatic re-ask when the look tool is
+  available to the model (`_look_attached` and a chat scope), because the model then looks again itself; the log line ends with `reask_skip=none|look|trivial`.
+  Why the re-ask exists and what it costs: the first description may not mention what a later question asks (about 12 s on the CPU eye, whatever the question);
+  the look tool answers only when the model needs it (about 2.5 s, one cut-out). Live on 2026-12-18 (72 h of counts): 33 requests with a picture, 14 follow-ups,
+  8 re-asks, the tool attached to no model.
 - **CI:** a GitHub Actions workflow that runs the tests on every push and pull request.
 - **Pipes:** re-validate or retire them. They read images from the message list they receive and rely on
   markers that the filter injects per request and that are not stored in the chat history.

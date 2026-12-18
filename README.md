@@ -202,6 +202,9 @@ asks about it later. The filter handles this in three steps:
    question (`reask_earlier_images`, default: the newest earlier image, only within the last
    `reask_window_turns` user messages). This is what makes “and what colour is the background?” work even if
    the first description never mentioned the background. If that second call fails, the stored analysis is used.
+   The look is skipped, and the stored analysis is used, when the [look tool](#5-tool--look-at-image-optional) is
+   available to the model (it then looks again itself, only when it needs to, at one part of the picture) and when the
+   message only says thanks or ok (`reask_with_look_tool`, `reask_skip_trivial`).
 3. **Never leak.** The raw image is removed from every user message, so a text-only model never sees it.
 
 The same image sent again with a *different* question is analysed again; with the same question it is served
@@ -338,6 +341,8 @@ never uses it). With `look_hint = auto` the filter tells the model about the too
 | `max_history_images` | `3` | How many earlier images (newest first) are taken into account per request |
 | `reask_earlier_images` | `1` | Follow-up with a new question: look at this many of the newest earlier images again (one extra vision call each). `0` = always reuse the stored analysis |
 | `reask_window_turns` | `4` | Only images from the last N user messages are looked at again |
+| `reask_with_look_tool` | off | When the look tool is attached to the model (or switched on in the chat) the automatic look at the whole picture with the new question is skipped, because the model looks again itself when it needs to. On = do both |
+| `reask_skip_trivial` | on | No automatic look for a message that only thanks, agrees or greets ("thanks", "ok", "dzięki", "kiitos"; never with a question mark or a digit) |
 | `cache_max_entries` | `64` | Size of the in-memory analysis store (`0` = off) |
 | `cache_ttl_s` | `86400` | How long a stored analysis stays valid (`0` = until restart) |
 | `annotate_stripped_images` | `true` | Leave `[IMAGE n attached …]` where an image was removed |
@@ -495,7 +500,8 @@ Use this if you run small LLM/VLMs and want to avoid overload.
   image again (`reask_earlier_images`).
 - Every vision call costs time. With a CPU-only vision model a call can take tens of seconds; a follow-up with
   a new question therefore takes about as long as the first question. Use `reask_earlier_images = 0` if you
-  prefer speed.
+  prefer speed, or attach the look tool to the model: the automatic look is then skipped and the model looks at
+  one part of the picture (a few seconds) only when it needs to.
 - The analysis store is in memory only (see above) unless the Vision Service is installed: it keeps finished analyses
   in a file for 30 days (`VRM_CACHE=off` in its settings file keeps them in memory instead).
 - The pixel analysis measures what has a clear shape: boxes, tables with lines, arrows, labelled block arrows,

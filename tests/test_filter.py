@@ -563,6 +563,180 @@ class FilterTests(unittest.TestCase):
         self.assertEqual([c["tags"][0] for c in self.server.calls], [tag(BLUE)])
         self.assertNotIn("looked at again", system_texts(out))
 
+    # ------------------------- no needless re-ask: acknowledgements, and a model that has the look tool
+    IDS = {
+        "__user__": {"id": "u1", "role": "admin"},
+        "__metadata__": {"user_id": "u1", "chat_id": "c1", "message_id": "m1"},
+    }
+
+    def followup(self, text, tools=True, ids=True, model=None):
+        """Turn two of a chat whose picture was analysed in turn one; returns (output, the log line of turn two)."""
+        self.mod._bridge().pictures.clear()
+        self._turn1()
+        body = {
+            "messages": [
+                user("What colour?", RED),
+                assistant("It is red."),
+                user(text),
+            ]
+        }
+        if tools:
+            body["tool_ids"] = ["look_at_image"]
+        with self.assertLogs("vision_router_max", level="INFO") as cm:
+            out = self.run_inlet(body, model=model, **(self.IDS if ids else {}))
+        return out, [m for m in cm.output if "vision-router:" in m][-1]
+
+    def test_trivial_messages_are_recognised(self):
+        trivial = self.mod._is_trivial_message
+        for text in (
+            "thanks",
+            "Thanks!",
+            "ok",
+            "OK 👍",
+            "got it, thanks",
+            "makes sense",
+            "thanks a lot for the help",
+            "dzięki",
+            "Dzięki za pomoc",
+            "Bardzo dziękuję",
+            "kiitos",
+            "Kiitos paljon!",
+            "👍",
+            "!!",
+        ):
+            self.assertTrue(trivial(text), text)
+        for text in (
+            "",
+            "   ",
+            "thanks?",
+            "ok 3",
+            "thanks, and what does the legend say",
+            "what does the bottom line say",
+            "Is there a border?",
+            "tell me more",
+            "describe it again",
+            "dzięki, a co jest na dole",
+            "ok ok ok ok ok ok ok",  # more than six words is not an acknowledgement any more
+        ):
+            self.assertFalse(trivial(text), text)
+
+    def test_followup_thanks_does_not_look_again(self):
+        out, line = self.followup("thanks", tools=False, ids=False)
+        self.assertEqual(self.server.calls, [], "an acknowledgement asks nothing")
+        s = system_texts(out)
+        self.assertIn(
+            f"[img:{tag(RED)}]", s
+        )  # the saved analysis still reaches the model
+        self.assertNotIn("looked at again", s)
+        self.assertNotIn("data:image", dump(out))
+        self.assertIn("reasked=0", line)
+        self.assertIn("reask_skip=trivial", line)
+
+    def test_followup_thanks_with_a_question_still_looks_again(self):
+        out, line = self.followup("thanks, is there a border?", tools=False, ids=False)
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertIn("reasked=1", line)
+        self.assertIn("reask_skip=none", line)
+
+    def test_the_trivial_skip_can_be_switched_off(self):
+        self.f.valves.reask_skip_trivial = False
+        out, line = self.followup("thanks", tools=False, ids=False)
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertIn("reasked=1", line)
+
+    def test_followup_with_the_look_tool_does_not_look_at_the_whole_picture_again(self):
+        out, line = self.followup("Is there a border around it?")
+        self.assertEqual(
+            self.server.calls, [], "the model can use look_at_image itself"
+        )
+        s = system_texts(out)
+        self.assertIn(
+            f"[img:{tag(RED)}]", s
+        )  # the saved analysis still reaches the model
+        self.assertIn("LOOK TOOL:", s)  # and the note that tells it about the tool
+        self.assertNotIn("looked at again", s)
+        self.assertNotIn("data:image", dump(out))
+        self.assertIn("reasked=0", line)
+        self.assertIn("reask_skip=look", line)
+
+    def test_the_look_tool_may_be_attached_to_the_model(self):
+        model = {"id": "text-model", "info": {"meta": {"toolIds": ["look_at_image"]}}}
+        out, line = self.followup("Is there a border?", tools=False, model=model)
+        self.assertEqual(self.server.calls, [])
+        self.assertIn("reask_skip=look", line)
+
+    def test_without_the_look_tool_the_follow_up_looks_again_as_before(self):
+        out, line = self.followup("Is there a border around it?", tools=False)
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertIn("reasked=1", line)
+        self.assertIn("reask_skip=none", line)
+        self.assertNotIn("LOOK TOOL:", system_texts(out))
+
+    def test_another_tool_does_not_count_as_the_look_tool(self):
+        self.mod._bridge().pictures.clear()
+        self._turn1()
+        body = {
+            "messages": [user("What colour?", RED), assistant("red"), user("border?")],
+            "tool_ids": ["some_other_tool"],
+        }
+        self.run_inlet(body, **self.IDS)
+        self.assertEqual(len(self.server.calls), 1)
+
+    def test_the_look_tool_without_a_chat_cannot_work_so_the_follow_up_looks_again(
+        self,
+    ):
+        out, line = self.followup("Is there a border around it?", ids=False)
+        self.assertEqual(len(self.server.calls), 1, "nothing is kept without ids")
+        self.assertIn("reask_skip=none", line)
+
+    def test_the_look_tool_switched_off_in_the_filter_does_not_stop_the_look(self):
+        self.f.valves.look_enabled = False
+        out, line = self.followup("Is there a border around it?")
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertIn("reask_skip=none", line)
+
+    def test_the_valve_restores_the_automatic_look_next_to_the_tool(self):
+        self.f.valves.reask_with_look_tool = True
+        out, line = self.followup("Is there a border around it?")
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertIn("reasked=1", line)
+        self.assertIn("LOOK TOOL:", system_texts(out))
+
+    def test_the_look_tool_does_not_stop_the_first_analysis_of_a_picture_without_one(
+        self,
+    ):
+        # after a restart the saved analysis is gone: the picture must be analysed once, whatever the tool
+        self.mod._bridge().pictures.clear()
+        body = {
+            "messages": [
+                user("What colour?", RED),
+                assistant("It is red."),
+                user("Is there a border around it?"),
+            ],
+            "tool_ids": ["look_at_image"],
+        }
+        out = self.run_inlet(body, **self.IDS)
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertIn(
+            "What colour?", self.server.calls[0]["prompt"]
+        )  # its own question
+        self.assertIn(f"[img:{tag(RED)}]", system_texts(out))
+        self.assertNotIn("data:image", dump(out))
+
+    def test_a_new_picture_is_analysed_whatever_the_look_tool_or_the_words(self):
+        self.mod._bridge().pictures.clear()
+        self._turn1()
+        body = {
+            "messages": [
+                user("What colour?", RED),
+                assistant("red"),
+                user("thanks", BLUE),
+            ],
+            "tool_ids": ["look_at_image"],
+        }
+        self.run_inlet(body, **self.IDS)
+        self.assertEqual([c["tags"][0] for c in self.server.calls], [tag(BLUE)])
+
     def test_cold_cache_followup_analyzes_old_image(self):
         out = self.run_inlet(
             {"messages": [user("What colour?", RED), assistant("red"), user("why?")]}
