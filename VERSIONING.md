@@ -10,6 +10,7 @@
     - `filters/openwebui-vision-router-max-filter.py`
     - `pipes/vision_followup_pipe.py`
     - `pipes/graph_followup_pipe.py`
+    - `openwebui_tools/look_at_image_tool.py`
 
 ## What to change for each release
 - **Patch** bumps (x.y.Z): bug fixes, performance improvements, or internal refactors.

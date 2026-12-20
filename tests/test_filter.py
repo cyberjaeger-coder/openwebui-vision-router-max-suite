@@ -15,12 +15,14 @@ import hashlib
 import importlib.util
 import io
 import json
+import logging
 import os
 import struct
 import threading
+import time
 import unittest
 import zlib
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -38,6 +40,10 @@ def load_module(path=FILTER_PATH):
     spec = importlib.util.spec_from_file_location("vrm_filter_under_test", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    # The valve vision_service_url defaults to "auto", which looks at one fixed local address. Point that at a
+    # port nobody listens on, so no test depends on (or disturbs) a real service running on the machine.
+    if hasattr(mod, "_SERVICE_DEFAULT_URL"):
+        mod._SERVICE_DEFAULT_URL = "http://127.0.0.1:1"
     return mod
 
 
@@ -119,10 +125,11 @@ class FakeOllama:
     def __init__(self):
         self.calls = []
         # ok | http500 | http400 | thinking_eats_budget | always_empty | empty_stop |
-        # always_cut | cut | reject_think
+        # always_cut | cut | reject_think | crop_http400 (only the cut-out calls fail) | long_look
         self.mode = "ok"
         # like the SAMPO gateway (aiohttp default): refuse request bodies above this many bytes
         self.max_body = None
+        self.delay = 0.0  # seconds to think before answering
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -137,6 +144,7 @@ class FakeOllama:
                 raws = [base64.b64decode(i) for i in imgs]
                 outer.calls.append(
                     {
+                        "t": time.monotonic(),
                         "prompt": msg.get("content", ""),
                         "tags": [tag(i) for i in imgs],
                         "bytes": n,
@@ -150,12 +158,21 @@ class FakeOllama:
                         ),
                     }
                 )
+                if outer.delay:
+                    time.sleep(outer.delay)
                 if outer.max_body and n > outer.max_body:
                     self.send_response(413)
                     self.end_headers()
                     self.wfile.write(
                         f"Maximum request body size {outer.max_body} exceeded, actual body size {n}".encode()
                     )
+                    return
+                if outer.mode == "crop_http400" and "cut-out of ONE drawing" in (
+                    msg.get("content", "")
+                ):
+                    self.send_response(400)
+                    self.end_headers()
+                    self.wfile.write(b"boom")
                     return
                 if outer.mode in ("http500", "http400"):
                     code = 500 if outer.mode == "http500" else 400
@@ -189,6 +206,13 @@ class FakeOllama:
                     text = "VERDICT: PASS\nREASON:\nok\nMISSING:\n- nothing\nHALLUCINATION_RISK: LOW"
                 elif "OCR-only extraction" in prompt:
                     text = "OCR:\nTEST 4821"
+                elif "cut-out of ONE drawing" in prompt:
+                    text = f"A tooth with a clasp [crop:{t}]."
+                # the look_at_image tool; long_look: an answer far above look_max_chars
+                elif "eyes of a text-only assistant" in prompt:
+                    text = f"LOOK-ANSWER [look:{t}]"
+                    if outer.mode == "long_look":
+                        text += " filler" * 1000
                 else:
                     text = good_analysis(t)
                 data = json.dumps(
@@ -538,6 +562,180 @@ class FilterTests(unittest.TestCase):
         )
         self.assertEqual([c["tags"][0] for c in self.server.calls], [tag(BLUE)])
         self.assertNotIn("looked at again", system_texts(out))
+
+    # ------------------------- no needless re-ask: acknowledgements, and a model that has the look tool
+    IDS = {
+        "__user__": {"id": "u1", "role": "admin"},
+        "__metadata__": {"user_id": "u1", "chat_id": "c1", "message_id": "m1"},
+    }
+
+    def followup(self, text, tools=True, ids=True, model=None):
+        """Turn two of a chat whose picture was analysed in turn one; returns (output, the log line of turn two)."""
+        self.mod._bridge().pictures.clear()
+        self._turn1()
+        body = {
+            "messages": [
+                user("What colour?", RED),
+                assistant("It is red."),
+                user(text),
+            ]
+        }
+        if tools:
+            body["tool_ids"] = ["look_at_image"]
+        with self.assertLogs("vision_router_max", level="INFO") as cm:
+            out = self.run_inlet(body, model=model, **(self.IDS if ids else {}))
+        return out, [m for m in cm.output if "vision-router:" in m][-1]
+
+    def test_trivial_messages_are_recognised(self):
+        trivial = self.mod._is_trivial_message
+        for text in (
+            "thanks",
+            "Thanks!",
+            "ok",
+            "OK 👍",
+            "got it, thanks",
+            "makes sense",
+            "thanks a lot for the help",
+            "dzięki",
+            "Dzięki za pomoc",
+            "Bardzo dziękuję",
+            "kiitos",
+            "Kiitos paljon!",
+            "👍",
+            "!!",
+        ):
+            self.assertTrue(trivial(text), text)
+        for text in (
+            "",
+            "   ",
+            "thanks?",
+            "ok 3",
+            "thanks, and what does the legend say",
+            "what does the bottom line say",
+            "Is there a border?",
+            "tell me more",
+            "describe it again",
+            "dzięki, a co jest na dole",
+            "ok ok ok ok ok ok ok",  # more than six words is not an acknowledgement any more
+        ):
+            self.assertFalse(trivial(text), text)
+
+    def test_followup_thanks_does_not_look_again(self):
+        out, line = self.followup("thanks", tools=False, ids=False)
+        self.assertEqual(self.server.calls, [], "an acknowledgement asks nothing")
+        s = system_texts(out)
+        self.assertIn(
+            f"[img:{tag(RED)}]", s
+        )  # the saved analysis still reaches the model
+        self.assertNotIn("looked at again", s)
+        self.assertNotIn("data:image", dump(out))
+        self.assertIn("reasked=0", line)
+        self.assertIn("reask_skip=trivial", line)
+
+    def test_followup_thanks_with_a_question_still_looks_again(self):
+        out, line = self.followup("thanks, is there a border?", tools=False, ids=False)
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertIn("reasked=1", line)
+        self.assertIn("reask_skip=none", line)
+
+    def test_the_trivial_skip_can_be_switched_off(self):
+        self.f.valves.reask_skip_trivial = False
+        out, line = self.followup("thanks", tools=False, ids=False)
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertIn("reasked=1", line)
+
+    def test_followup_with_the_look_tool_does_not_look_at_the_whole_picture_again(self):
+        out, line = self.followup("Is there a border around it?")
+        self.assertEqual(
+            self.server.calls, [], "the model can use look_at_image itself"
+        )
+        s = system_texts(out)
+        self.assertIn(
+            f"[img:{tag(RED)}]", s
+        )  # the saved analysis still reaches the model
+        self.assertIn("LOOK TOOL:", s)  # and the note that tells it about the tool
+        self.assertNotIn("looked at again", s)
+        self.assertNotIn("data:image", dump(out))
+        self.assertIn("reasked=0", line)
+        self.assertIn("reask_skip=look", line)
+
+    def test_the_look_tool_may_be_attached_to_the_model(self):
+        model = {"id": "text-model", "info": {"meta": {"toolIds": ["look_at_image"]}}}
+        out, line = self.followup("Is there a border?", tools=False, model=model)
+        self.assertEqual(self.server.calls, [])
+        self.assertIn("reask_skip=look", line)
+
+    def test_without_the_look_tool_the_follow_up_looks_again_as_before(self):
+        out, line = self.followup("Is there a border around it?", tools=False)
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertIn("reasked=1", line)
+        self.assertIn("reask_skip=none", line)
+        self.assertNotIn("LOOK TOOL:", system_texts(out))
+
+    def test_another_tool_does_not_count_as_the_look_tool(self):
+        self.mod._bridge().pictures.clear()
+        self._turn1()
+        body = {
+            "messages": [user("What colour?", RED), assistant("red"), user("border?")],
+            "tool_ids": ["some_other_tool"],
+        }
+        self.run_inlet(body, **self.IDS)
+        self.assertEqual(len(self.server.calls), 1)
+
+    def test_the_look_tool_without_a_chat_cannot_work_so_the_follow_up_looks_again(
+        self,
+    ):
+        out, line = self.followup("Is there a border around it?", ids=False)
+        self.assertEqual(len(self.server.calls), 1, "nothing is kept without ids")
+        self.assertIn("reask_skip=none", line)
+
+    def test_the_look_tool_switched_off_in_the_filter_does_not_stop_the_look(self):
+        self.f.valves.look_enabled = False
+        out, line = self.followup("Is there a border around it?")
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertIn("reask_skip=none", line)
+
+    def test_the_valve_restores_the_automatic_look_next_to_the_tool(self):
+        self.f.valves.reask_with_look_tool = True
+        out, line = self.followup("Is there a border around it?")
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertIn("reasked=1", line)
+        self.assertIn("LOOK TOOL:", system_texts(out))
+
+    def test_the_look_tool_does_not_stop_the_first_analysis_of_a_picture_without_one(
+        self,
+    ):
+        # after a restart the saved analysis is gone: the picture must be analysed once, whatever the tool
+        self.mod._bridge().pictures.clear()
+        body = {
+            "messages": [
+                user("What colour?", RED),
+                assistant("It is red."),
+                user("Is there a border around it?"),
+            ],
+            "tool_ids": ["look_at_image"],
+        }
+        out = self.run_inlet(body, **self.IDS)
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertIn(
+            "What colour?", self.server.calls[0]["prompt"]
+        )  # its own question
+        self.assertIn(f"[img:{tag(RED)}]", system_texts(out))
+        self.assertNotIn("data:image", dump(out))
+
+    def test_a_new_picture_is_analysed_whatever_the_look_tool_or_the_words(self):
+        self.mod._bridge().pictures.clear()
+        self._turn1()
+        body = {
+            "messages": [
+                user("What colour?", RED),
+                assistant("red"),
+                user("thanks", BLUE),
+            ],
+            "tool_ids": ["look_at_image"],
+        }
+        self.run_inlet(body, **self.IDS)
+        self.assertEqual([c["tags"][0] for c in self.server.calls], [tag(BLUE)])
 
     def test_cold_cache_followup_analyzes_old_image(self):
         out = self.run_inlet(
@@ -1244,6 +1442,550 @@ class FilterTests(unittest.TestCase):
         self.assertEqual(len(sizes), 2)
         self.assertTrue(all(n <= 150_000 for n in sizes), sizes)
         self.assertNotIn("VISION ANALYSIS FAILED", system_texts(out))
+
+
+REPORT_MARK = "STRUCTURE-TEST-REPORT"
+DELEGATED_MARK = "DELEGATED-BY-THE-SERVICE"
+CROP_FACTS = '  - block arrow labelled "K", light green, points right; its tip touches a solid vertical line at x=204'
+
+
+class FakeVisionService:
+    """Stand-in for the Vision Service: GET /health, POST /analyze (pixel facts) and POST /v1/analyze (everything)."""
+
+    def __init__(self):
+        self.calls = []  # POST /analyze
+        self.analyze_calls = []  # POST /v1/analyze (the parsed payloads)
+        self.health_calls = 0
+        self.mode = "ok"  # /analyze: ok | http500 | empty | not_json
+        self.analyze_mode = (
+            "ok"  # /v1/analyze: ok | http500 | error_line | garbage | stall
+        )
+        self.stall_s = 3.0
+        self.delay = 0.0  # seconds the pixel analysis (/analyze) takes
+        # the first line of the pixel report (the real one names the picture size that all its positions refer to)
+        self.report_head = "IMAGE STRUCTURE (found by pixel analysis)"
+        self.health = {
+            "ok": True,
+            "service": "vrm-vision",
+            "protocol": 1,
+            "version": "test",
+            "features": ["structure"],
+        }
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def reply(self, code, body, ctype="application/json"):
+                data = body if isinstance(body, bytes) else json.dumps(body).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                if self.path != "/health":
+                    return self.reply(404, {"error": "not found"})
+                outer.health_calls += 1
+                self.reply(200, outer.health)
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(n).decode())
+                if self.path == "/v1/analyze":
+                    try:
+                        return self.analyze_everything(req)
+                    except (BrokenPipeError, ConnectionResetError):
+                        return  # the filter gave up waiting (that is what some tests are about)
+                outer.calls.append(
+                    {
+                        "t": time.monotonic(),
+                        "path": self.path,
+                        "tag": tag(req["image_b64"]),
+                        "image_b64": req["image_b64"],
+                        "crops": req.get("crops"),
+                    }
+                )
+                if outer.delay:
+                    time.sleep(outer.delay)
+                if outer.mode == "http500":
+                    return self.reply(500, {"error": "analysis failed: RuntimeError"})
+                if outer.mode == "not_json":
+                    return self.reply(200, b"<html>not json</html>", "text/html")
+                if outer.mode == "empty":
+                    return self.reply(200, {"report": "  ", "figures": []})
+                figures = [
+                    {
+                        "id": f"f{i}",
+                        "bbox": [0, 0, 8, 8],
+                        "facts": CROP_FACTS,
+                        "png_b64": BLUE,
+                    }
+                    for i in (1, 2)
+                ][: req.get("crops", 3)]
+                self.reply(
+                    200,
+                    {
+                        "report": f"{outer.report_head}\n{REPORT_MARK}\n"
+                        'FIGURE f1 at x1-9 y1-9\n  - block arrow labelled "K"',
+                        "figures": figures,
+                        "n_figures": 2,
+                        "size": [8, 8],
+                    },
+                )
+
+            def analyze_everything(self, req):
+                outer.analyze_calls.append(
+                    {"t": time.monotonic(), "tag": tag(req["image_b64"]), **req}
+                )
+                if outer.analyze_mode == "http500":
+                    return self.reply(500, b"boom", "text/plain")
+                if outer.analyze_mode == "stall":
+                    time.sleep(outer.stall_s)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.end_headers()
+                w = self.wfile
+                if outer.analyze_mode == "garbage":
+                    w.write(b"this is not json\n")
+                    return
+                if outer.analyze_mode == "error_line":
+                    w.write(b'{"error": "analysis failed: RuntimeError"}\n')
+                    return
+                w.write(b'{"status": "Fake service: looking at the picture"}\n')
+                t = tag(req["image_b64"])
+                block = {
+                    "vision_text": good_analysis(t),
+                    "score": 100,
+                    "reasons": [],
+                    "ocr_attach": "",
+                    "verifier_text": "",
+                    "verifier_ok": True,
+                    "verifier_reason": "verifier_disabled",
+                    "verifier_risk": "UNKNOWN",
+                    "gate_tripped": False,
+                    "verifier_missing": [],
+                    "ocr_present": True,
+                    "structure_text": f"IMAGE STRUCTURE NOTE: trust this.\n{DELEGATED_MARK}",
+                    "structure_error": "",
+                    "structure_partial": False,
+                }
+                w.write(
+                    json.dumps({"block": block, "cached": False, "ms": 7}).encode()
+                    + b"\n"
+                )
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def reset(self):
+        self.calls.clear()
+        self.analyze_calls.clear()
+        self.health_calls = 0
+        self.mode = "ok"
+        self.analyze_mode = "ok"
+        self.delay = 0.0
+        self.report_head = "IMAGE STRUCTURE (found by pixel analysis)"
+        self.health["service"] = "vrm-vision"
+        self.health["protocol"] = 1
+        self.health["features"] = ["structure"]
+
+
+class StructureServiceTests(unittest.TestCase):
+    """The optional Vision Service, pixel-analysis part: found by itself, errors named, never cached."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_module()
+        cls.server = FakeOllama()
+        cls.structure = FakeVisionService()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.stop()
+        cls.structure.stop()
+
+    def setUp(self):
+        self.mod.Filter._CACHE.clear()
+        self.mod._shared_notes().clear()
+        self.server.calls.clear()
+        self.server.mode = "ok"
+        self.server.delay = 0.0
+        self.structure.reset()
+        self.f = self.mod.Filter()
+        self.f.valves.ollama_base_url = self.server.url
+        self.f.valves.vision_model_id = "fake-vlm"
+        self.f.valves.multi_image_strategy = "last"
+        self.f.valves.vision_service_url = self.structure.url
+        self.events = []
+
+        async def emitter(ev):
+            self.events.append(ev)
+
+        self.emitter = emitter
+
+    def run_inlet(self, body):
+        return asyncio.run(
+            self.f.inlet(
+                body, __event_emitter__=self.emitter, __model__={"id": "text-model"}
+            )
+        )
+
+    def crop_calls(self):
+        return [c for c in self.server.calls if "cut-out of ONE drawing" in c["prompt"]]
+
+    def use_auto(self, url=None):
+        """The valve at its default ('auto') and the 'default address' pointed at the fake service."""
+        self.f.valves.vision_service_url = "auto"
+        self.mod._SERVICE_DEFAULT_URL = url or self.structure.url
+
+    def tearDown(self):
+        self.mod._SERVICE_DEFAULT_URL = "http://127.0.0.1:1"
+
+    # --------------------------------------------------------------------- off / auto / explicit
+    def test_default_is_auto_and_an_absent_service_changes_nothing(self):
+        self.assertEqual(self.mod.Filter().valves.vision_service_url, "auto")
+        self.f.valves.vision_service_url = (
+            "auto"  # the default address is a closed port here
+        )
+        with self.assertLogs("vision_router_max", level="INFO") as cm:
+            out = self.run_inlet({"messages": [user("What is this?", RED)]})
+            out2 = self.run_inlet({"messages": [user("And this?", BLUE)]})
+        self.assertEqual(self.structure.calls, [])
+        self.assertEqual(len(self.server.calls), 2)  # the filter analysed both itself
+        for o in (out, out2):
+            self.assertNotIn("STRUCTURE", system_texts(o))  # no failure note either
+            self.assertNotIn("PICTURE DESCRIPTIONS", system_texts(o))
+        looked = [l for l in cm.output if "no vision service at the default" in l]
+        self.assertEqual(len(looked), 1, "nothing there is remembered, not asked again")
+        loud = [r.getMessage() for r in cm.records if r.levelno >= logging.WARNING]
+        self.assertEqual(loud, [], "no service is the normal case, not a warning")
+        # ... for a minute; then it looks again, and now it is there
+        state = self.mod._shared_notes()["service|http://127.0.0.1:1"]
+        state["miss_at"] -= 61
+        self.mod._SERVICE_DEFAULT_URL = self.structure.url
+        out3 = self.run_inlet({"messages": [user("Again?", GREEN)]})
+        self.assertIn(REPORT_MARK, system_texts(out3))
+
+    def test_auto_finds_the_service_and_asks_health_once(self):
+        self.use_auto()
+        out = self.run_inlet(
+            {"messages": [user("Which way do the arrows point?", RED)]}
+        )
+        self.assertEqual(self.structure.health_calls, 1)
+        self.assertEqual(len(self.structure.calls), 1)
+        self.assertIn(REPORT_MARK, system_texts(out))
+        self.run_inlet({"messages": [user("And here?", BLUE)]})
+        self.assertEqual(
+            self.structure.health_calls,
+            1,
+            "a service that answered is trusted for a while",
+        )
+        self.assertEqual(len(self.structure.calls), 2)
+
+    def test_auto_ignores_something_else_on_that_port(self):
+        self.use_auto()
+        self.structure.health["service"] = "something-else"
+        out = self.run_inlet({"messages": [user("x", RED)]})
+        self.assertEqual(self.structure.calls, [])
+        self.assertNotIn("STRUCTURE", system_texts(out))
+
+    def test_a_service_that_was_there_and_is_gone_is_reported(self):
+        own = FakeVisionService()
+        self.use_auto(own.url)
+        out = self.run_inlet({"messages": [user("x", RED)]})
+        self.assertIn(REPORT_MARK, system_texts(out))
+        own.stop()
+        out = self.run_inlet(
+            {"messages": [user("y", BLUE)]}
+        )  # another picture: not from the store
+        s = system_texts(out)
+        self.assertIn("IMAGE STRUCTURE ANALYSIS FAILED (", s)
+        self.assertIn(
+            f"[img:{tag(BLUE)}]", s
+        )  # the vision description is still delivered
+
+    def test_explicit_address_that_does_not_answer_is_reported(self):
+        self.f.valves.vision_service_url = "http://127.0.0.1:1"
+        out = self.run_inlet({"messages": [user("x", RED)]})
+        self.assertIn("IMAGE STRUCTURE ANALYSIS FAILED (", system_texts(out))
+
+    def test_off_words_switch_it_off(self):
+        for word in ("off", "", "None", " disabled "):
+            self.f.valves.vision_service_url = word
+            self.mod.Filter._CACHE.clear()
+            out = self.run_inlet({"messages": [user("x", RED)]})
+            self.assertNotIn("STRUCTURE", system_texts(out), word)
+        self.assertEqual(self.structure.calls, [])
+        self.assertEqual(self.structure.health_calls, 0)
+
+    # --------------------------------------------------------------------- what is injected
+    def test_report_and_cutout_descriptions_are_injected(self):
+        out = self.run_inlet(
+            {"messages": [user("Which way do the arrows point?", RED)]}
+        )
+        self.assertEqual(len(self.structure.calls), 1)
+        self.assertEqual(
+            (
+                self.structure.calls[0]["path"],
+                self.structure.calls[0]["tag"],
+                self.structure.calls[0]["crops"],
+            ),
+            ("/analyze", tag(RED), 3),
+        )
+        crops = self.crop_calls()
+        self.assertEqual(len(self.server.calls), 3)  # the whole image + two cut-outs
+        self.assertEqual([c["tags"] for c in crops], [[tag(BLUE)], [tag(BLUE)]])
+        self.assertIn(
+            CROP_FACTS.strip(), crops[0]["prompt"]
+        )  # the exact facts go along as context
+        s = system_texts(out)
+        self.assertIn(REPORT_MARK, s)
+        self.assertIn("IMAGE STRUCTURE NOTE", s)
+        self.assertIn("PICTURE DESCRIPTIONS", s)
+        self.assertIn(f"f1: A tooth with a clasp [crop:{tag(BLUE)}].", s)
+        self.assertIn(
+            f"[img:{tag(RED)}]", s
+        )  # the ordinary vision analysis is still there
+        self.assertNotIn("image_url", dump(out))
+        self.assertNotIn("data:image", dump(out))
+
+    def test_structure_is_asked_while_the_vision_model_is_still_working(self):
+        self.server.delay = 0.8
+        self.run_inlet({"messages": [user("x", RED)]})
+        first_vision = min(c["t"] for c in self.server.calls)
+        self.assertLess(
+            self.structure.calls[0]["t"] - first_vision,
+            0.5,
+            "the pixel analysis must start next to the vision call, not after it",
+        )
+
+    def test_the_two_analyses_overlap_instead_of_adding_up(self):
+        self.f.valves.structure_max_crops = (
+            0  # no cut-outs: one vision call, one pixel analysis
+        )
+        self.server.delay = 0.7
+        self.structure.delay = 0.7
+        started = time.monotonic()
+        self.run_inlet({"messages": [user("x", RED)]})
+        took = time.monotonic() - started
+        self.assertEqual(len(self.structure.calls), 1)
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertLess(took, 1.25, "one after the other they would need 1.4 s")
+
+    def test_a_vision_error_leaves_no_structure_work_behind(self):
+        self.server.mode = "http500"
+        self.f.valves.structure_max_crops = 3
+        with mock.patch.object(self.mod.asyncio, "sleep", mock.AsyncMock()):
+            out = self.run_inlet({"messages": [user("x", RED)]})
+        s = system_texts(out)
+        self.assertIn("VISION ANALYSIS FAILED", s)
+        self.assertNotIn("PICTURE DESCRIPTIONS", s)
+        self.assertEqual(self.crop_calls(), [])
+
+    def test_sequential_strategy_and_earlier_images_carry_the_structure(self):
+        self.f.valves.multi_image_strategy = "sequential"
+        out = self.run_inlet({"messages": [user("Compare", RED, GREEN)]})
+        s = system_texts(out)
+        self.assertEqual(s.count(REPORT_MARK), 2)
+        self.assertEqual(len(self.structure.calls), 2)
+        self.structure.calls.clear()
+        n_vision = len(self.server.calls)
+        self.f.valves.reask_earlier_images = 0
+        out = self.run_inlet(
+            {
+                "messages": [
+                    user("Compare", RED, GREEN),
+                    assistant("They differ."),
+                    user("Which one has arrows?"),
+                ]
+            }
+        )
+        self.assertEqual(self.structure.calls, [])  # served from the stored analysis
+        self.assertEqual(len(self.server.calls), n_vision)
+        self.assertEqual(system_texts(out).count(REPORT_MARK), 2)
+
+    def test_report_only_when_crops_are_switched_off(self):
+        self.f.valves.structure_max_crops = 0
+        out = self.run_inlet({"messages": [user("x", RED)]})
+        self.assertEqual(self.structure.calls[0]["crops"], 0)
+        self.assertEqual(len(self.server.calls), 1)
+        s = system_texts(out)
+        self.assertIn(REPORT_MARK, s)
+        self.assertNotIn("PICTURE DESCRIPTIONS", s)
+
+    # --------------------------------------------------------------------- failures: named, never stored
+    def test_service_error_is_reported_and_not_cached(self):
+        self.structure.mode = "http500"
+        out = self.run_inlet({"messages": [user("x", RED)]})
+        s = system_texts(out)
+        self.assertIn(
+            "IMAGE STRUCTURE ANALYSIS FAILED (HTTP 500 (analysis failed: RuntimeError))",
+            s,
+        )
+        self.assertIn("NOT been checked", s)
+        self.assertIn(
+            f"[img:{tag(RED)}]", s
+        )  # the vision description is still delivered
+        self.assertEqual(self.crop_calls(), [])
+        # nothing was stored: the same picture is analysed again, and now it works
+        self.structure.mode = "ok"
+        n = len(self.server.calls)
+        out = self.run_inlet({"messages": [user("x", RED)]})
+        self.assertGreater(len(self.server.calls), n)
+        self.assertIn(REPORT_MARK, system_texts(out))
+        self.assertNotIn("STRUCTURE ANALYSIS FAILED", system_texts(out))
+
+    def test_bad_answers_are_failures(self):
+        for mode in ("not_json", "empty"):
+            self.structure.mode = mode
+            s = system_texts(self.run_inlet({"messages": [user("x", BLUE)]}))
+            self.assertIn("IMAGE STRUCTURE ANALYSIS FAILED (", s, mode)
+        self.assertIn("empty report", s)
+
+    def test_failed_cutout_is_named_and_the_block_is_not_cached(self):
+        self.server.mode = "crop_http400"
+        out = self.run_inlet({"messages": [user("x", RED)]})
+        s = system_texts(out)
+        self.assertIn(REPORT_MARK, s)  # the report is still good
+        self.assertIn("the vision model could not look at this cut-out", s)
+        self.server.mode = "ok"
+        n = len(self.structure.calls)
+        self.run_inlet({"messages": [user("x", RED)]})
+        self.assertEqual(
+            len(self.structure.calls), n + 1
+        )  # analysed again, not served from the store
+
+    def test_structure_is_stored_and_an_earlier_analysis_without_it_is_upgraded(self):
+        self.f.valves.vision_service_url = "off"
+        self.run_inlet({"messages": [user("same question", RED)]})
+        self.assertEqual(self.structure.calls, [])
+        self.f.valves.vision_service_url = self.structure.url
+        out = self.run_inlet({"messages": [user("same question", RED)]})
+        self.assertEqual(
+            len(self.structure.calls), 1
+        )  # the old entry had no structure: made again
+        self.assertIn(REPORT_MARK, system_texts(out))
+        n_vision = len(self.server.calls)
+        out = self.run_inlet({"messages": [user("same question", RED)]})
+        self.assertEqual(len(self.structure.calls), 1)  # now it is a cache hit
+        self.assertEqual(len(self.server.calls), n_vision)
+        self.assertIn(REPORT_MARK, system_texts(out))
+
+    def test_an_analysis_made_before_an_auto_service_existed_is_still_served(self):
+        self.f.valves.vision_service_url = "auto"  # nothing at the default address
+        self.run_inlet({"messages": [user("same question", RED)]})
+        n_vision = len(self.server.calls)
+        out = self.run_inlet({"messages": [user("same question", RED)]})
+        self.assertEqual(
+            len(self.server.calls), n_vision
+        )  # served from the store, not analysed again
+        self.assertNotIn("STRUCTURE", system_texts(out))
+
+    def test_long_report_is_cut_with_a_note(self):
+        self.f.valves.structure_max_chars = 120
+        out = self.run_inlet({"messages": [user("x", RED)]})
+        self.assertIn("[TRIMMED]", system_texts(out))
+
+    def test_log_has_counts_only(self):
+        with self.assertLogs("vision_router_max", level="INFO") as cm:
+            self.run_inlet({"messages": [user("x", RED)]})
+        joined = "\n".join(cm.output)
+        self.assertRegex(
+            joined,
+            r"structure ok figures=2 crops_looked_at=2 crops_failed=0 ms=\d+",
+        )
+        self.assertNotIn(REPORT_MARK, joined)
+        self.assertNotIn("block arrow", joined)
+
+    # --------------------------------------------------------------------- the whole analysis, delegated
+    def make_capable(self):
+        self.structure.health.update(protocol=2, features=["structure", "analyze"])
+
+    def test_the_whole_analysis_is_delegated_when_the_service_can_do_it(self):
+        self.make_capable()
+        self.use_auto()
+        self.f.valves.openwebui_api_key = "SECRET-KEY-123"
+        out = self.run_inlet({"messages": [user("What colour is it?", RED)]})
+        self.assertEqual(
+            self.server.calls, [], "the filter must not call the vision model itself"
+        )
+        self.assertEqual(self.structure.calls, [])
+        self.assertEqual(len(self.structure.analyze_calls), 1)
+        sent = self.structure.analyze_calls[0]
+        self.assertEqual(sent["question"], "What colour is it?")
+        self.assertEqual(sent["tag"], tag(RED))
+        self.assertEqual(sent["valves"]["vision_model_id"], "fake-vlm")
+        self.assertNotIn("SECRET-KEY-123", json.dumps(sent))
+        self.assertNotIn("openwebui_api_key", sent["valves"])
+        s = system_texts(out)
+        self.assertIn(DELEGATED_MARK, s)
+        self.assertIn(f"[img:{tag(RED)}]", s)
+        self.assertNotIn("data:image", dump(out))
+        # the service's progress lines reach the status line of the chat
+        texts = [e["data"]["description"] for e in self.events if e["type"] == "status"]
+        self.assertTrue(
+            any("Fake service: looking at the picture" in x for x in texts), texts
+        )
+
+    def test_a_delegated_analysis_is_kept_by_the_filter_too(self):
+        self.make_capable()
+        self.use_auto()
+        self.run_inlet({"messages": [user("same question", RED)]})
+        out = self.run_inlet({"messages": [user("same question", RED)]})
+        self.assertEqual(len(self.structure.analyze_calls), 1)
+        self.assertIn(DELEGATED_MARK, system_texts(out))
+
+    def test_an_old_service_only_gives_the_pixel_facts(self):
+        self.use_auto()  # protocol 1: no 'analyze'
+        out = self.run_inlet({"messages": [user("x", RED)]})
+        self.assertEqual(self.structure.analyze_calls, [])
+        self.assertEqual(len(self.structure.calls), 1)
+        self.assertGreaterEqual(len(self.server.calls), 1)
+        self.assertIn(REPORT_MARK, system_texts(out))
+
+    def test_when_the_service_cannot_analyse_the_filter_does_it_itself(self):
+        self.make_capable()
+        self.use_auto()
+        for mode in ("http500", "error_line", "garbage"):
+            self.mod.Filter._CACHE.clear()
+            self.server.calls.clear()
+            self.structure.analyze_mode = mode
+            with self.assertLogs("vision_router_max", level="WARNING") as cm:
+                out = self.run_inlet({"messages": [user(f"q {mode}", RED)]})
+            self.assertGreaterEqual(len(self.server.calls), 1, mode)
+            self.assertIn(f"[img:{tag(RED)}]", system_texts(out), mode)
+            self.assertIn(
+                "vision service could not be used", "\n".join(cm.output), mode
+            )
+
+    def test_a_service_that_takes_too_long_is_reported_and_not_asked_twice(self):
+        self.make_capable()
+        self.use_auto()
+        self.structure.analyze_mode = "stall"
+        self.structure.stall_s = 2.5
+        self.f.valves.vision_service_timeout_s = 1
+        out = self.run_inlet({"messages": [user("x", RED)]})
+        s = system_texts(out)
+        self.assertIn("VISION ANALYSIS FAILED", s)
+        self.assertIn("did not finish within 1 s", s)
+        self.assertEqual(
+            self.server.calls,
+            [],
+            "the same load must not be put on the vision model twice",
+        )
+        # a failure is not stored: with a working service the next request analyses again
+        self.structure.analyze_mode = "ok"
+        out = self.run_inlet({"messages": [user("x", RED)]})
+        self.assertIn(DELEGATED_MARK, system_texts(out))
 
 
 if __name__ == "__main__":

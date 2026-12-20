@@ -9,17 +9,45 @@ import numpy as np
 from . import detect, layers
 from . import tables as tables_mod
 
+# How many characters of a box or line text the sections of the report show; the rest is repeated in full in the
+# FULL TEXT section at the end (so the structure stays easy to read and no word of the OCR is lost).
+TREE_CLIP = 60
+BOX_CLIP = 90
+LINE_CLIP = 110
+FULL_TEXT_MAX_CHARS = (
+    4000  # the FULL TEXT section stops here; what is left out is counted in a note
+)
+FULL_TEXT_ENTRY_MAX = (
+    1200  # one single box or line is cut at this length even in the FULL TEXT section
+)
 
-def clip(t, n=60):
-    t = " ".join(t.split())
+
+def norm(t):
+    return " ".join(t.split())
+
+
+def clip(t, n=TREE_CLIP):
+    t = norm(t)
     return t if len(t) <= n else t[: n - 1] + "…"
+
+
+MAX_FIGURE_LINES = 6  # a picture region with more OCR lines than this is treated as text, not as a drawing
+
+
+def lines_inside(bbox, lines):
+    x0, y0, x1, y1 = bbox
+    return sum(
+        1
+        for l in lines
+        if x0 <= (l["x0"] + l["x1"]) / 2 <= x1 and y0 <= (l["y0"] + l["y1"]) / 2 <= y1
+    )
 
 
 def figure_regions(bgr, boxes, lines, edges_dbg_ink=None, min_ink=2500):
     """Picture-like regions: thick, compact clusters of ink that are neither boxes, text nor thin connectors."""
     h, w = bgr.shape[:2]
     bg = detect.page_bg(bgr)
-    ink = np.abs(bgr.astype(np.int16) - bg.astype(np.int16)).max(axis=2) > 14
+    ink = detect.chan_max(np.abs(bgr.astype(np.int16) - bg.astype(np.int16))) > 14
     for l in lines:
         ink[
             max(0, int(l["y0"]) - 1) : int(l["y1"]) + 2,
@@ -67,6 +95,10 @@ def analyze_full(path, crops_dir=None, lines=None):
     res = detect.analyze(path, lines=lines)
     bgr, boxes, lines = res["bgr"], res["boxes"], res["lines"]
     h, w = bgr.shape[:2]
+    photo = bool(res.get("photo"))
+    plain = photo or bool(
+        res.get("text_page")
+    )  # no shapes are looked for in a photograph or a page of text
     out = dict(
         path=path,
         size=[w, h],
@@ -74,6 +106,9 @@ def analyze_full(path, crops_dir=None, lines=None):
         boxes=boxes,
         edges=res["edges"],
         notes=res["notes"],
+        photo=photo,
+        text_page=bool(res.get("text_page")),
+        adjust=res.get("adjust"),
     )
     # text colours per word
     layers.word_styles(bgr, lines)
@@ -87,17 +122,20 @@ def analyze_full(path, crops_dir=None, lines=None):
     out["columns"] = layers.find_columns(
         bgr, boxes, skip_ids=cell_ids, explicit_edges=res["edges"]
     )
-    # arrows and lines
-    arrows = layers.block_arrows(bgr, lines, boxes)
-    ignore = [a["bbox"] for a in arrows] + [
-        (int(l["x0"]), int(l["y0"]), int(l["x1"]), int(l["y1"])) for l in lines
-    ]
-    ignore += [b["bbox"] for b in boxes]
-    vlines = layers.vertical_lines(bgr, ignore)
-    links = layers.link_arrows(arrows, vlines)
+    # arrows and lines (not in a photograph or a page of text: noise and glyph edges there look like block arrows and drawings)
+    if plain:
+        arrows, vlines, links = [], [], []
+    else:
+        arrows = layers.block_arrows(bgr, lines, boxes)
+        ignore = [a["bbox"] for a in arrows] + [
+            (int(l["x0"]), int(l["y0"]), int(l["x1"]), int(l["y1"])) for l in lines
+        ]
+        ignore += [b["bbox"] for b in boxes]
+        vlines = layers.vertical_lines(bgr, ignore)
+        links = layers.link_arrows(arrows, vlines)
     out["arrows"], out["vlines"], out["links"] = arrows, vlines, links
     # picture regions
-    figs = figure_regions(bgr, boxes, lines)
+    figs = [] if plain else figure_regions(bgr, boxes, lines)
     for f in figs:
         f.update(layers.figure_facts(bgr, f, arrows, vlines, links))
         xs0 = (
@@ -154,7 +192,10 @@ def analyze_full(path, crops_dir=None, lines=None):
             + reg[..., 2]
         )
         f["colors"] = int((np.unique(keys, return_counts=True)[1] >= 20).sum())
-        if f["colors"] >= 25 or f["arrows"]:
+        # a region that holds a page of text lines is text, not a drawing: its lines must reach the report
+        if (f["colors"] >= 25 or f["arrows"]) and lines_inside(
+            f["bbox"], lines
+        ) <= MAX_FIGURE_LINES:
             keep.append(f)
     for i, f in enumerate(keep, 1):
         if f["id"] != f"f{i}" and f.get("crop_file"):
@@ -188,7 +229,8 @@ def table_text(t):
     return "\n".join(rows)
 
 
-def tree_lines(boxes, edges, skip_ids):
+def tree_lines(boxes, edges, skip_ids, limits=None):
+    """The outline of the arrow connections; ``limits`` (id -> characters shown) collects what the outline shortened."""
     byid = {b["id"]: b for b in boxes}
     kids, has_parent = {}, set()
     for a, b in edges:
@@ -201,7 +243,9 @@ def tree_lines(boxes, edges, skip_ids):
 
     def rec(i, depth):
         b = byid[i]
-        label = clip(b["text"]) or "(no text)"
+        label = clip(b["text"], TREE_CLIP) or "(no text)"
+        if limits is not None:
+            limits[i] = min(limits.get(i, TREE_CLIP), TREE_CLIP)
         mark = " (again)" if i in seen else ""
         lines.append("  " * depth + f'- [{i}] "{label}"{mark}')
         if i in seen:
@@ -215,15 +259,70 @@ def tree_lines(boxes, edges, skip_ids):
     return lines
 
 
+def figure_fact_lines(f):
+    """The exact facts about the arrows and lines inside one picture region, one line each."""
+    out = []
+    if f["arrows"]:
+        for lk in f["links"]:
+            a, l = lk["arrow"], lk["line"]
+            tgt = (
+                f"; its tip touches a {l['kind']} vertical line at x={l['x']}"
+                if l
+                else "; no line next to its tip"
+            )
+            out.append(
+                f"  - block arrow labelled \"{a['label']}\", {a['color']}, points {a['direction']}{tgt}"
+            )
+    for l in f["lines"]:
+        out.append(
+            f"  - {l['kind']} vertical line at x={l['x']} from y={l['y0']} to y={l['y1']}"
+        )
+    return out
+
+
+def figure_text(f):
+    """Header and facts of one picture region, as lines."""
+    x0, y0, x1, y1 = f["bbox"]
+    beside = (
+        f" - it sits to the right of table row {f['beside_table_row']}"
+        if f.get("beside_table_row")
+        else ""
+    )
+    head = (
+        f"FIGURE {f['id']} at x{x0}-{x1} y{y0}-{y1}{beside} "
+        "(a drawing or picture; cut out as a separate crop for the vision model):"
+    )
+    return [head] + figure_fact_lines(f)
+
+
 def render(info):
     boxes = info["boxes"]
     byid = {b["id"]: b for b in boxes}
     W, H = info["size"]
     cell_ids = {c["box"]["id"] for t in info["tables"] for c in t["cells"]}
     col_ids = {m for c in info["columns"] for m in c["members"]}
+    # what the sections shortened: box id -> characters of its text shown; free lines
+    limits, long_lines = {}, []
     out = [
         f"IMAGE STRUCTURE (found by pixel analysis, not by a language model; image {W}x{H} px, x to the right, y downward)"
     ]
+    adj = info.get("adjust")
+    if adj and adj.get("used"):
+        out.append(
+            f"NOTE: the letters are small (about {adj['median_h']:.0f} px), so the text was read again from a copy enlarged "
+            f"{adj['k']:g}x, which gave {adj['after'] / max(adj['before'], 1):.1f} times the readable letters of the first reading. "
+            "All positions are in the pixels of the original picture."
+        )
+    if info.get("photo") or info.get("text_page"):
+        what = (
+            "a photograph"
+            if info.get("photo")
+            else "a page of text lines (a document, a terminal, a photo of a screen)"
+        )
+        out.append(
+            f"NOTE: this looks like {what}, so arrows, drawings and connections are not looked for. "
+            "Letters can be misread: digits (0 and 8, 1 and 7), punctuation and letters that look alike are the least reliable."
+        )
     seq = {
         frozenset(p)
         for c in info["columns"]
@@ -237,7 +336,7 @@ def render(info):
     if edges:
         out.append("")
         out.append("CONNECTIONS (arrows run parent -> child; indentation = depth):")
-        out += tree_lines(boxes, edges, cell_ids)
+        out += tree_lines(boxes, edges, cell_ids, limits)
         out.append("(boxes not in this tree are listed below only if they carry text)")
     for t in info["tables"]:
         out.append("")
@@ -252,8 +351,9 @@ def render(info):
         out.append(f"COLUMN {i} (a vertical sequence, read top to bottom; {how}):")
         for j, m in enumerate(c["members"]):
             b = byid[m]
+            limits[m] = min(limits.get(m, BOX_CLIP), BOX_CLIP)
             out.append(
-                f"  {j + 1}. [{m}] \"{clip(b['text'], 90)}\""
+                f"  {j + 1}. [{m}] \"{clip(b['text'], BOX_CLIP)}\""
                 + (
                     "  (column title; filled "
                     + layers.color_name(b["fill"][::-1])
@@ -277,35 +377,13 @@ def render(info):
         out.append("")
         out.append("OTHER TEXT BOXES:")
         for b in loose:
+            limits[b["id"]] = min(limits.get(b["id"], BOX_CLIP), BOX_CLIP)
             out.append(
-                f"  [{b['id']}] x{b['bbox'][0]}-{b['bbox'][2]} y{b['bbox'][1]}-{b['bbox'][3]} \"{clip(b['text'], 90)}\""
+                f"  [{b['id']}] x{b['bbox'][0]}-{b['bbox'][2]} y{b['bbox'][1]}-{b['bbox'][3]} \"{clip(b['text'], BOX_CLIP)}\""
             )
     for f in info["figures"]:
-        x0, y0, x1, y1 = f["bbox"]
         out.append("")
-        beside = (
-            f" - it sits to the right of table row {f['beside_table_row']}"
-            if f.get("beside_table_row")
-            else ""
-        )
-        out.append(
-            f"FIGURE {f['id']} at x{x0}-{x1} y{y0}-{y1}{beside} (a drawing or picture; cut out as a separate crop for the vision model):"
-        )
-        if f["arrows"]:
-            for lk in f["links"]:
-                a, l = lk["arrow"], lk["line"]
-                tgt = (
-                    f"; its tip touches a {l['kind']} vertical line at x={l['x']}"
-                    if l
-                    else "; no line next to its tip"
-                )
-                out.append(
-                    f"  - block arrow labelled \"{a['label']}\", {a['color']}, points {a['direction']}{tgt}"
-                )
-        for l in f["lines"]:
-            out.append(
-                f"  - {l['kind']} vertical line at x={l['x']} from y={l['y0']} to y={l['y1']}"
-            )
+        out += figure_text(f)
     in_fig = {id(lk["arrow"]) for f in info["figures"] for lk in f["links"]}
     orphans = [lk for lk in info.get("links", []) if id(lk["arrow"]) not in in_fig]
     if orphans:
@@ -339,10 +417,43 @@ def render(info):
             else "TEXT LINES (no boxes, tables or arrows were found; each line with its position, reading order):"
         )
         for l in free:
-            out.append(
-                f"  x{int(l['x0'])}-{int(l['x1'])} y{int(l['y0'])}-{int(l['y1'])} \"{clip(layers.styled_text(l), 110)}\""
-            )
+            where = f"x{int(l['x0'])}-{int(l['x1'])} y{int(l['y0'])}-{int(l['y1'])}"
+            text = layers.styled_text(l)
+            if len(norm(text)) > LINE_CLIP:
+                long_lines.append((where, text))
+            out.append(f'  {where} "{clip(text, LINE_CLIP)}"')
+    out += full_text_lines(boxes, limits, long_lines)
     return "\n".join(out)
+
+
+def full_text_lines(boxes, limits, long_lines):
+    """The FULL TEXT section: every box text and free line that a section above shortened, in full (last, so a cut at
+    the end of the report takes it first). Nothing is added when nothing was shortened.
+    """
+    entries = []
+    for b in boxes:
+        limit = limits.get(b["id"])
+        if limit is not None and len(norm(b["text"])) > limit:
+            entries.append(f"  [{b['id']}] \"{clip(b['text'], FULL_TEXT_ENTRY_MAX)}\"")
+    for where, text in long_lines:
+        entries.append(f'  {where} "{clip(text, FULL_TEXT_ENTRY_MAX)}"')
+    if not entries:
+        return []
+    out = [
+        "",
+        "FULL TEXT (the OCR text of the boxes and lines whose text is shortened above; [bN] is the box with that id; "
+        "keep these words unless they are clearly garbled):",
+    ]
+    used = 0
+    for n, entry in enumerate(entries):
+        if used + len(entry) > FULL_TEXT_MAX_CHARS and n:
+            out.append(
+                f"  (… {len(entries) - n} more shortened texts are not repeated here)"
+            )
+            break
+        out.append(entry)
+        used += len(entry) + 1
+    return out
 
 
 if __name__ == "__main__":
