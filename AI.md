@@ -1,4 +1,4 @@
-# CLAUDE.md — developer notes for the Vision Router MAX Suite
+# Developer notes for the Vision Router MAX Suite
 
 Open WebUI **filter** that gives any text-only LLM the ability to "see": it sends the image to an Ollama vision
 model (side-call), injects the analysis as a system message and removes the raw image from the request.
