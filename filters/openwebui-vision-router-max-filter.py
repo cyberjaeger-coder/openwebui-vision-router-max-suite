@@ -2,13 +2,20 @@
 title: Vision Router MAX - Filter (Ollama side-call + Multi-Image Strategy + Quality Gate + Retry + Verifier + Clarify) [stdlib]
 author: cyberjaeger
 credits: iamg30, open-webui, atgehrhardt (base), ChatGPT (OpenAI)
-version: 0.4.1
+version: 0.5.2
 required_open_webui_version: 0.3.8
 """
 
 from pydantic import BaseModel, Field
 from typing import Callable, Awaitable, Any, Optional, Tuple, Literal, Dict, List
+from collections import OrderedDict
 import base64
+import hashlib
+import io
+import logging
+import sys
+import time
+import types
 import urllib.parse
 import re
 import json
@@ -16,11 +23,146 @@ import asyncio
 import urllib.request
 import urllib.error
 
-from open_webui.utils.misc import get_last_user_message_item
+log = logging.getLogger("vision_router_max")
+
+
+# get_last_user_message_item inlined for OpenWebUI 0.9.x compatibility
+def get_last_user_message_item(messages: list) -> dict | None:
+    for m in reversed(messages):
+        if isinstance(m, dict) and m.get("role") == "user":
+            return m
+    return None
+
+
+_CACHE_FORMAT = "2"  # bump when the stored analysis format changes (2: empty answers are never served)
+
+# Appended to a vision answer that stopped at the output limit, so the text model knows the
+# end is missing instead of treating a cut-off answer as complete.
+_TRUNCATED_NOTE = (
+    "\n\n[VISION OUTPUT TRUNCATED: the vision model reached its output limit; everything "
+    "after this point is missing. Do not invent the missing part.]"
+)
+
+
+# --- shrinking of oversized images --------------------------------------------------------------
+# Some vision backends refuse large request bodies (the SAMPO gateway is an aiohttp server with its
+# default limit of 1 MiB and answers HTTP 413). A photo or a full-screen screenshot is often larger,
+# so the filter re-encodes such an image as JPEG, and scales it down when needed, before the call.
+_MIN_SIDE = 384  # never scale the shorter side below this many pixels
+_MAX_PIXELS = 120_000_000  # do not even decode anything bigger than this
+
+
+def _pillow():
+    """(Image, ImageOps) from Pillow, or None. Open WebUI ships Pillow; the tests may not have it."""
+    try:
+        from PIL import Image, ImageOps  # type: ignore
+
+        return Image, ImageOps
+    except Exception:
+        return None
+
+
+def _flatten_for_jpeg(img: Any, Image: Any) -> Any:
+    """Convert to RGB or L: transparency is composited on white, palettes and CMYK become RGB."""
+    mode = img.mode
+    if mode in ("RGB", "L"):
+        return img
+    if mode in ("RGBA", "LA", "PA") or (mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.getchannel("A"))
+        return bg
+    if mode.startswith("I;16") or mode == "I":
+        return img.point(lambda i: i * (1.0 / 256)).convert("L")
+    return img.convert("RGB")
+
+
+def _shrink_image_bytes(raw: bytes, budget: int) -> Tuple[Optional[bytes], str]:
+    """Re-encode ``raw`` (any format Pillow reads) as a JPEG of at most ``budget`` bytes.
+
+    Keeps the resolution while the quality can still go down (small text stays readable), then scales
+    down in a few steps. Returns (jpeg_bytes, "") or (None, reason). The EXIF rotation is applied,
+    because a re-encoded JPEG loses the tag.
+    """
+    pil = _pillow()
+    if pil is None:
+        return None, "Pillow is not installed"
+    Image, ImageOps = pil
+    try:
+        img = Image.open(io.BytesIO(raw))
+        if img.size[0] * img.size[1] > _MAX_PIXELS:
+            return None, "the image has too many pixels"
+        img.load()
+        img = ImageOps.exif_transpose(img) or img
+        img = _flatten_for_jpeg(img, Image)
+        w, h = img.size
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+
+        def encode(im: Any, quality: int) -> bytes:
+            buf = io.BytesIO()
+            im.save(buf, "JPEG", quality=quality, optimize=True)
+            return buf.getvalue()
+
+        data = b""
+        for quality in (88, 76):
+            data = encode(img, quality)
+            if len(data) <= budget:
+                return data, ""
+        scale = 1.0
+        for _ in range(6):  # bytes grow roughly with the pixel count
+            scale *= max(0.3, min(0.85, (budget / max(1, len(data))) ** 0.5 * 0.93))
+            size = (max(1, int(w * scale)), max(1, int(h * scale)))
+            if min(size) < _MIN_SIDE:
+                break
+            data = encode(img.resize(size, resample), 80)
+            if len(data) <= budget:
+                return data, ""
+    except (
+        Exception
+    ) as e:  # corrupt file, a format Pillow cannot read, out of memory, ...
+        return None, f"cannot decode or re-encode the image ({type(e).__name__})"
+    return None, "it cannot get below the size budget without losing too much detail"
+
+
+def _shared_cache() -> "OrderedDict[str, Dict[str, Any]]":
+    """Analysis cache that outlives re-imports of this module.
+
+    Some Open WebUI versions execute function code again on every request, so a plain
+    class attribute would start empty each time. A tiny holder module kept in
+    sys.modules survives that and is shared by every thread of the process.
+    """
+    holder = sys.modules.get("_vision_router_max_store")
+    if holder is None:
+        holder = types.ModuleType("_vision_router_max_store")
+        holder.cache = OrderedDict()
+        sys.modules["_vision_router_max_store"] = holder
+    return holder.cache
+
+
+def _shared_notes() -> Dict[str, Dict[str, Any]]:
+    """What this process has learned about each vision backend (memory only, per process).
+
+    Lives in the same holder module as the cache, so it also survives re-imports.
+    """
+    holder = sys.modules.get("_vision_router_max_store")
+    if holder is None:
+        _shared_cache()  # creates the holder
+        holder = sys.modules["_vision_router_max_store"]
+    if not hasattr(holder, "notes"):  # holder made by an older version of this file
+        holder.notes = {}
+    return holder.notes
 
 
 class Filter:
     HARD_MAX_IMAGES = 10  # hard-cap for safety/stability
+    _IMAGE_PART_TYPES = ("image_url", "input_image")
+    _UUID_RE = re.compile(
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+        r"|[0-9a-fA-F]{32}"
+    )
+    # image hash -> analysis block, shared by every instance and every re-import
+    # of this module (see _shared_cache)
+    _CACHE: "OrderedDict[str, Dict[str, Any]]" = _shared_cache()
 
     class Valves(BaseModel):
         priority: int = Field(
@@ -54,6 +196,10 @@ class Filter:
         openwebui_file_metadata_path: str = Field(
             default="/api/files/{id}",
             description="Fallback path template when file content endpoint is unavailable.",
+        )
+        openwebui_api_key: str = Field(
+            default="",
+            description="OpenWebUI API key for authenticated file fetches (required in OpenWebUI 0.9.x+). Generate under User Settings → API Keys.",
         )
         resolve_image_timeout_s: int = Field(
             default=10, description="Timeout for fetching image URLs in seconds."
@@ -105,7 +251,26 @@ class Filter:
 
         # --- Controls / exclusions ---
         skip_reroute_models: list[str] = Field(
-            default_factory=list, description="Models that bypass this filter."
+            default_factory=list,
+            description="Exact model IDs that bypass this filter (legacy list field; 'skip_model_ids' below is easier to edit in the UI).",
+        )
+        skip_model_ids: str = Field(
+            default="",
+            description=(
+                "Comma-separated model IDs that bypass this filter, e.g. natively vision-capable models or "
+                "follow-up pipes. Case-insensitive; an ID also matches manifold pipe sub-IDs ('id.something')."
+            ),
+        )
+        native_vision_id_patterns: str = Field(
+            default="minicpm-v,-vl,vision",
+            description=(
+                "Comma-separated substrings. A model whose ID (or base model ID) contains one of them is "
+                "treated as natively vision-capable and bypasses this filter. Empty = off."
+            ),
+        )
+        skip_pipe_models: bool = Field(
+            default=True,
+            description="Bypass Open WebUI pipe/manifold 'models' (functions that process the messages themselves).",
         )
         enabled_for_admins: bool = Field(
             default=True, description="Enable for admin users."
@@ -119,8 +284,45 @@ class Filter:
 
         # --- Performance / low-hardware guards ---
         max_output_tokens: int = Field(
-            default=650,
-            description="Ollama num_predict cap for side-calls (lower = faster, less CPU/RAM).",
+            default=2000,
+            description=(
+                "Ollama num_predict cap for one vision call. Dense diagrams, tables and documents need "
+                "1000+ tokens, and a vision model that 'thinks' spends part of the budget on that. "
+                "Simple photos stop early, so a high cap costs nothing there."
+            ),
+        )
+        max_output_tokens_retry: int = Field(
+            default=4000,
+            description=(
+                "num_predict cap for the one automatic retry when the first vision answer was empty or cut "
+                "off at the cap. While this process runs, later calls start with it."
+            ),
+        )
+        vision_thinking: Literal["auto", "off", "default"] = Field(
+            default="auto",
+            description=(
+                "Reasoning ('thinking') of the vision model. auto: backend default; if an answer comes back "
+                "empty or cut off, retry once with think=false and the larger cap. off: always send "
+                "think=false. default: never send it. A backend that rejects the field (HTTP 400) is "
+                "remembered and not asked again."
+            ),
+        )
+        shrink_large_images: bool = Field(
+            default=True,
+            description=(
+                "Re-encode an image that is larger than 'max image bytes' as JPEG (and scale it down if "
+                "needed) before it goes to the vision model. Needs Pillow, which Open WebUI ships. Without "
+                "it the image is sent as it is. The analysis is still stored under the original image."
+            ),
+        )
+        max_image_bytes: int = Field(
+            default=700_000,
+            description=(
+                "Picture bytes (before base64) allowed in one vision request; with several images in one "
+                "request (block strategy) they share it. The SAMPO gateway refuses request bodies above "
+                "1 MiB with HTTP 413, which is about 780 KB of picture; the default leaves room for the "
+                "prompt. 0 = no limit."
+            ),
         )
         max_concurrent_sidecalls: int = Field(
             default=1,
@@ -151,6 +353,59 @@ class Filter:
         inject_as_role: str = Field(
             default="system",
             description="Role used for injected vision analysis message.",
+        )
+        injection_position: Literal["before_last_user", "first_system"] = Field(
+            default="before_last_user",
+            description=(
+                "Where the injected vision message goes. 'before_last_user' = right before the last user "
+                "message (legacy). 'first_system' = merged into the first system message (safer for chat "
+                "templates that only allow a system message at the very start)."
+            ),
+        )
+
+        # --- Follow-ups: Open WebUI resends the whole chat history on every turn ---
+        history_images: Literal["analyze_missing", "cached_only", "off"] = Field(
+            default="analyze_missing",
+            description=(
+                "What to do with images from EARLIER user messages:\n"
+                "- analyze_missing: reuse the saved analysis; analyze images that have none yet\n"
+                "- cached_only: reuse saved analyses only (never start a vision call for old images)\n"
+                "- off: only strip old images (the main model will not know about them)"
+            ),
+        )
+        max_history_images: int = Field(
+            default=3,
+            description="Max number of EARLIER images (newest first) included per request. Older ones are stripped and mentioned as not analyzed.",
+        )
+        reask_earlier_images: int = Field(
+            default=1,
+            description=(
+                "Follow-up questions without a new image: look again at up to this many of the "
+                "newest earlier images with the NEW question (one extra vision pass each), because "
+                "the first description may not mention what you ask now. The saved analysis is "
+                "reused when the question is the same, when the vision backend fails, or when "
+                "history_images is not 'analyze_missing'. 0 = always reuse the saved analysis."
+            ),
+        )
+        reask_window_turns: int = Field(
+            default=4,
+            description="Only images sent within the last N user messages are looked at again (keeps unrelated later questions from triggering vision passes).",
+        )
+        cache_max_entries: int = Field(
+            default=64,
+            description="In-memory analysis cache size (number of images). 0 disables the cache.",
+        )
+        cache_ttl_s: int = Field(
+            default=86400,
+            description="How long a saved analysis stays valid, in seconds (0 = until restart / reload).",
+        )
+        annotate_stripped_images: bool = Field(
+            default=True,
+            description="Leave a short text marker such as '[IMAGE 1 attached ...]' where an image was removed, so the main model can refer to it.",
+        )
+        debug_log: bool = Field(
+            default=False,
+            description="Log extra structural lines (counts and roles only, never image or message content).",
         )
 
         # --- Vision prompts (generic) ---
@@ -280,7 +535,6 @@ class Filter:
         self._sem_limit = int(getattr(self.valves, "max_concurrent_sidecalls", 1) or 1)
         self._sem = asyncio.Semaphore(max(1, self._sem_limit))
 
-    
     def _get_sem(self) -> asyncio.Semaphore:
         limit = int(getattr(self.valves, "max_concurrent_sidecalls", 1) or 1)
         limit = max(1, limit)
@@ -341,22 +595,28 @@ class Filter:
                 ]
             )
         for item in candidates:
-            if isinstance(item, str) and item.startswith("data:image") and "base64," in item:
+            if (
+                isinstance(item, str)
+                and item.startswith("data:image")
+                and "base64," in item
+            ):
                 return item.split("base64,", 1)[1]
             if isinstance(item, str) and self._is_base64_image(item):
                 return self._normalize_base64(item)
         return None
 
-    def _fetch_url_as_base64(self, url: str) -> Optional[str]:
+    def _fetch_url_as_base64(self, url: str, use_auth: bool = False) -> Optional[str]:
         if not url or not isinstance(url, str):
             return None
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme not in {"http", "https"}:
             return None
         try:
-            req = urllib.request.Request(
-                url, headers={"Accept": "application/octet-stream,application/json"}
-            )
+            headers = {"Accept": "application/octet-stream,application/json"}
+            api_key = (getattr(self.valves, "openwebui_api_key", "") or "").strip()
+            if use_auth and api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+            req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(
                 req, timeout=int(self.valves.resolve_image_timeout_s)
             ) as resp:
@@ -395,10 +655,10 @@ class Filter:
             return self._fetch_url_as_base64(url)
         if url.startswith("/") and self.valves.openwebui_base_url:
             candidate = self.valves.openwebui_base_url.rstrip("/") + url
-            return self._fetch_url_as_base64(candidate)
+            return self._fetch_url_as_base64(candidate, use_auth=True)
         if self._is_uuid_like(url):
             for candidate in self._candidate_openwebui_urls(url):
-                fetched = self._fetch_url_as_base64(candidate)
+                fetched = self._fetch_url_as_base64(candidate, use_auth=True)
                 if fetched:
                     return fetched
         return None
@@ -410,19 +670,27 @@ class Filter:
         # Polish
         if any(ch in t for ch in ["ą", "ć", "ę", "ł", "ń", "ó", "ś", "ż", "ź"]):
             return "pl"
-        if re.search(r"\b(co|jak|dlaczego|proszę|czy|jest|to|nie)\b", t) and re.search(r"\b(jest|nie|co)\b", t):
+        if re.search(r"\b(co|jak|dlaczego|proszę|czy|jest|to|nie)\b", t) and re.search(
+            r"\b(jest|nie|co)\b", t
+        ):
             return "pl"
 
         # Spanish
-        if any(ch in t for ch in ["¿", "¡", "ñ", "á", "é", "í", "ó", "ú"]) or re.search(r"\b(que\s+dice|lee|texto)\b", t):
+        if any(ch in t for ch in ["¿", "¡", "ñ", "á", "é", "í", "ó", "ú"]) or re.search(
+            r"\b(que\s+dice|lee|texto)\b", t
+        ):
             return "es"
 
         # German
-        if any(ch in t for ch in ["ä", "ö", "ü", "ß"]) or re.search(r"\b(bitte|was\s+steht|lies|text)\b", t):
+        if any(ch in t for ch in ["ä", "ö", "ü", "ß"]) or re.search(
+            r"\b(bitte|was\s+steht|lies|text)\b", t
+        ):
             return "de"
 
         # French
-        if any(ch in t for ch in ["ç", "œ"]) or re.search(r"\b(qu['’]est-ce|lire|texte)\b", t):
+        if any(ch in t for ch in ["ç", "œ"]) or re.search(
+            r"\b(qu['’]est-ce|lire|texte)\b", t
+        ):
             return "fr"
 
         # Italian
@@ -432,134 +700,146 @@ class Filter:
         return "en"
 
     def _lang_hint(self, user_text: str) -> str:
-        preset = (getattr(self.valves, "language_preset", "auto") or "auto").strip().lower()
+        preset = (
+            (getattr(self.valves, "language_preset", "auto") or "auto").strip().lower()
+        )
         if preset == "auto":
             return "Use the same language as the USER QUESTION for the content. If unclear/mixed, use English. Keep section headers in English."
-        return f"Use language '{preset}' for the content. Keep section headers in English."
+        return (
+            f"Use language '{preset}' for the content. Keep section headers in English."
+        )
 
+    # ---------- detect images ----------
+    @staticmethod
+    def _classify_image_ref(value: Any) -> Optional[Tuple[str, str]]:
+        """Classify one image reference.
 
-# ---------- detect images ----------
-    def _has_images(self, user_message: dict) -> bool:
-        if not user_message:
+        Returns (kind, value) with kind in 'b64' | 'url' | 'file_id', or None when the
+        value is not usable as an image reference.
+        """
+        if not isinstance(value, str):
+            return None
+        v = value.strip()
+        if not v:
+            return None
+        head = v[:16].lower()
+        if head.startswith("data:"):
+            if head.startswith("data:image") and "base64," in v:
+                return ("b64", v.split("base64,", 1)[1])
+            return None
+        if head.startswith(("http://", "https://")) or v.startswith("/"):
+            return ("url", v)
+        if Filter._UUID_RE.fullmatch(v):
+            return ("file_id", v)
+        if len(v) >= 64:
+            return ("b64", v)
+        return None
+
+    @staticmethod
+    def _is_image_file_entry(item: Any) -> bool:
+        """True for message 'files' entries that are images (not PDFs / documents)."""
+        if not isinstance(item, dict):
             return False
-
-        raw = user_message.get("images", None)
-        # Open WebUI may include "images": [] even when no images are attached
-        if isinstance(raw, list):
-            for item in raw:
-                if isinstance(item, str) and item.strip():
-                    return True
-                if isinstance(item, dict):
-                    if item.get("data") or item.get("base64") or item.get("b64"):
-                        return True
-                    image_url = item.get("image_url") or {}
-                    if isinstance(image_url, dict) and image_url.get("url"):
-                        return True
-                    if item.get("url"):
-                        return True
-            return False
-        if isinstance(raw, str):
-            return bool(raw.strip())
-        if raw is not None:
-            # some other truthy representation
+        if str(item.get("type") or "").lower() == "image":
             return True
-
-        files = user_message.get("files")
-        if isinstance(files, list):
-            for item in files:
-                if isinstance(item, str) and item.strip():
-                    return True
-                if isinstance(item, dict):
-                    if item.get("data") or item.get("base64") or item.get("b64"):
-                        return True
-                    if item.get("url"):
-                        return True
-                    file_obj = item.get("file")
-                    if isinstance(file_obj, dict):
-                        if file_obj.get("data") or file_obj.get("base64") or file_obj.get("b64"):
-                            return True
-                        if file_obj.get("url") or file_obj.get("id"):
-                            return True
-
-        content = user_message.get("content")
-        if isinstance(content, list):
-            return any(
-                isinstance(item, dict) and item.get("type") == "image_url"
-                for item in content
-            )
+        for key in ("content_type", "mime_type", "mime"):
+            v = item.get(key)
+            if isinstance(v, str) and v.lower().startswith("image/"):
+                return True
+        file_obj = item.get("file")
+        if isinstance(file_obj, dict):
+            meta = file_obj.get("meta")
+            ct = meta.get("content_type") if isinstance(meta, dict) else None
+            if isinstance(ct, str) and ct.lower().startswith("image/"):
+                return True
         return False
 
-    # ---------- extract base64 images ----------
-    def _extract_base64_images(self, user_message: dict) -> list[str]:
-        imgs: list[str] = []
+    def _image_candidates(self, msg: dict) -> List[Tuple[str, str]]:
+        """Ordered, de-duplicated image references of ONE message as (kind, value)."""
+        if not isinstance(msg, dict):
+            return []
 
-        def _normalize_image(value: Any) -> Optional[str]:
-            if not value:
+        def pick(obj: Any) -> Optional[Tuple[str, str]]:
+            """First usable reference inside an image-like object."""
+            if isinstance(obj, str):
+                return self._classify_image_ref(obj)
+            if not isinstance(obj, dict):
                 return None
-            if isinstance(value, str):
-                if value.startswith("data:image") and "base64," in value:
-                    try:
-                        return value.split("base64,", 1)[1]
-                    except Exception:
-                        return None
-                return value.strip() or None
-            if isinstance(value, dict):
-                data = value.get("data") or value.get("base64") or value.get("b64")
-                if isinstance(data, str) and data.strip():
-                    return data.strip()
-                url = value.get("url")
-                if not isinstance(url, str):
-                    image_url = value.get("image_url") or {}
-                    if isinstance(image_url, dict):
-                        url = image_url.get("url")
-                if isinstance(url, str) and url.strip():
-                    if url.startswith("data:image") and "base64," in url:
-                        try:
-                            return url.split("base64,", 1)[1]
-                        except Exception:
-                            return None
-                    return url.strip()
-                file_obj = value.get("file")
-                if isinstance(file_obj, dict):
-                    data = file_obj.get("data") or file_obj.get("base64") or file_obj.get("b64")
-                    if isinstance(data, str) and data.strip():
-                        return data.strip()
-                    url = file_obj.get("url") or file_obj.get("id")
-                    if isinstance(url, str) and url.strip():
-                        if url.startswith("data:image") and "base64," in url:
-                            try:
-                                return url.split("base64,", 1)[1]
-                            except Exception:
-                                return None
-                        return url.strip()
+            holders = [obj]
+            if isinstance(obj.get("file"), dict):
+                holders.append(obj["file"])
+            for h in holders:
+                for key in ("data", "base64", "b64"):
+                    ref = self._classify_image_ref(h.get(key))
+                    if ref:
+                        return ref
+                iu = h.get("image_url")
+                if isinstance(iu, dict):
+                    iu = iu.get("url")
+                for cand in (iu, h.get("url"), h.get("id")):
+                    ref = self._classify_image_ref(cand)
+                    if ref:
+                        return ref
             return None
 
-        raw = user_message.get("images")
-        if isinstance(raw, list):
-            for it in raw:
-                normalized = _normalize_image(it)
-                if normalized:
-                    imgs.append(normalized)
+        def dedupe(refs: List[Optional[Tuple[str, str]]]) -> List[Tuple[str, str]]:
+            return list(dict.fromkeys(r for r in refs if r))
 
-        content = user_message.get("content")
+        # 1) content parts. This is what current Open WebUI sends: uploaded files
+        #    are already resolved to data: URIs before inlet filters run.
+        content = msg.get("content")
         if isinstance(content, list):
-            for item in content:
-                if isinstance(item, dict) and item.get("type") == "image_url":
-                    url = (item.get("image_url") or {}).get("url")
-                    normalized = _normalize_image(url)
-                    if normalized:
-                        imgs.append(normalized)
+            found = dedupe(
+                [
+                    pick(item)
+                    for item in content
+                    if isinstance(item, dict)
+                    and item.get("type") in self._IMAGE_PART_TYPES
+                ]
+            )
+            if found:
+                # 'files' / 'images' only mirror these parts, so they are ignored
+                return found
 
-        files = user_message.get("files")
+        # 2) Ollama-style 'images' list
+        raw = msg.get("images")
+        if isinstance(raw, str):
+            raw = [raw]
+        if isinstance(raw, list):
+            found = dedupe([pick(item) for item in raw])
+            if found:
+                return found
+
+        # 3) 'files' entries that really are images (older Open WebUI versions)
+        files = msg.get("files")
         if isinstance(files, list):
-            for item in files:
-                normalized = _normalize_image(item)
-                if normalized:
-                    imgs.append(normalized)
+            return dedupe(
+                [pick(item) for item in files if self._is_image_file_entry(item)]
+            )
+        return []
 
-        # de-dupe preserve order
-        imgs = list(dict.fromkeys(imgs))
-        return imgs
+    def _has_images(self, user_message: dict) -> bool:
+        return bool(self._image_candidates(user_message))
+
+    async def _resolve_message_images(self, msg: dict) -> Tuple[List[str], int]:
+        """Resolve the images of one message to base64 strings.
+
+        Returns (base64_list, number_of_images_that_could_not_be_loaded).
+        """
+        imgs: List[str] = []
+        failed = 0
+        for kind, val in self._image_candidates(msg):
+            b64: Optional[str] = None
+            if kind == "b64":
+                if self._is_base64_image(val):
+                    b64 = self._normalize_base64(val)
+            elif self.valves.resolve_image_urls:
+                b64 = await asyncio.to_thread(self._fetch_image_as_base64, val)
+            if b64:
+                imgs.append(b64)
+            else:
+                failed += 1
+        return list(dict.fromkeys(imgs)), failed
 
     # ---------- user text only ----------
     def _get_user_text_only(self, user_message: dict) -> str:
@@ -587,7 +867,7 @@ class Filter:
     def _extract_section(self, txt: str, header: str) -> str:
         if not txt:
             return ""
-        pat = rf"(?is){re.escape(header)}\s*:\s*(.*?)(?=\n[A-Z][A-Z ]+\s*:|\Z)"
+        pat = rf"(?is){re.escape(header)}[ \t]*:[ \t]*\n?(.*?)(?=\n[A-Z][A-Z ]+(?:\([^)\n]*\))?\s*:|\Z)"
         m = re.search(pat, txt)
         return m.group(1).strip() if m else ""
 
@@ -682,7 +962,11 @@ class Filter:
             ],
         }
 
-        pack = (getattr(self.valves, "text_request_language_pack", "en") or "en").strip().lower()
+        pack = (
+            (getattr(self.valves, "text_request_language_pack", "en") or "en")
+            .strip()
+            .lower()
+        )
         if pack == "auto":
             pack = self._detect_lang(user_text)
         if pack not in packs:
@@ -728,12 +1012,135 @@ class Filter:
         n = min(len(imgs), self._sequential_limit())
         return imgs[:n], None
 
-    
     def _urlopen_text(self, req: urllib.request.Request, timeout_s: int) -> str:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             return resp.read().decode("utf-8", errors="replace")
 
-# ---------- stdlib ollama call ----------
+    # ---------- stdlib ollama call ----------
+    def _backend_notes(self) -> Dict[str, Any]:
+        key = f"{(self.valves.ollama_base_url or '').rstrip('/')}|{self.valves.vision_model_id}"
+        return _shared_notes().setdefault(key, {})
+
+    async def _vision_http(
+        self,
+        prompt: str,
+        images_b64: List[str],
+        num_predict: int,
+        think: Optional[bool],
+        timeout_s: int,
+    ) -> Tuple[Optional[str], str, str]:
+        """One Ollama /api/chat round trip, with the retries for 5xx and connection errors.
+
+        Returns (answer, done_reason, error). On failure ``answer`` is None and ``error`` is a
+        "VISION ERROR: ..." text.
+        """
+        payload: Dict[str, Any] = {
+            "model": self.valves.vision_model_id,
+            "stream": False,
+            "messages": [{"role": "user", "content": prompt, "images": images_b64}],
+            "options": {
+                "temperature": self.valves.temperature,
+                "num_predict": int(num_predict),
+            },
+        }
+        if think is not None:
+            payload["think"] = bool(think)
+
+        url = self.valves.ollama_base_url.rstrip("/") + "/api/chat"
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            url, data=data, headers={"Content-Type": "application/json"}, method="POST"
+        )
+
+        _last_error: str = ""
+        _retry_delays = [5, 15]  # seconds to wait before each retry attempt
+
+        for _attempt in range(3):  # 1 original + 2 retries
+            try:
+                async with self._get_sem():
+                    raw = await asyncio.to_thread(self._urlopen_text, req, timeout_s)
+                j = json.loads(raw)
+                msg = j.get("message") if isinstance(j, dict) else None
+                if not isinstance(msg, dict) or "content" not in msg:
+                    return None, "", f"VISION ERROR: Unexpected response: {j}"
+                content = msg.get("content")
+                return (
+                    content if isinstance(content, str) else "",
+                    str(j.get("done_reason") or ""),
+                    "",
+                )
+            except urllib.error.HTTPError as e:
+                try:
+                    body = e.read().decode("utf-8", errors="replace")
+                except Exception:
+                    body = ""
+                _last_error = f"VISION ERROR: HTTP {e.code} {e.reason}\n{body}"
+                if e.code == 413:
+                    _last_error += (
+                        f"\nHINT: the vision backend refused a request of about {len(data) // 1024} KB. "
+                        "Use a smaller picture, switch on the 'Shrink large images' valve (needs Pillow) "
+                        "or raise the request size limit of the vision backend or gateway."
+                    )
+                # 5xx errors are retriable (Ollama model still loading / OOM crash+restart)
+                if e.code >= 500 and _attempt < 2:
+                    await asyncio.sleep(_retry_delays[_attempt])
+                    continue
+                return None, "", _last_error
+            except Exception as e:
+                _last_error = f"VISION ERROR: {repr(e)}"
+                # Connection errors are retriable (Ollama process restarting)
+                _err_str = repr(e).lower()
+                if (
+                    any(
+                        k in _err_str
+                        for k in ("connection", "refused", "reset", "timeout", "broken")
+                    )
+                    and _attempt < 2
+                ):
+                    await asyncio.sleep(_retry_delays[_attempt])
+                    continue
+                return None, "", _last_error
+
+        return None, "", _last_error
+
+    def _shrink_for_backend(self, images_b64: List[str]) -> List[str]:
+        """Shrink the images that exceed the per-request byte budget. Blocking: run it in a thread."""
+        budget = int(getattr(self.valves, "max_image_bytes", 0) or 0)
+        if (
+            budget <= 0
+            or not getattr(self.valves, "shrink_large_images", True)
+            or not images_b64
+        ):
+            return images_b64
+        per_image = max(20_000, budget // len(images_b64))
+        out: List[str] = []
+        for b64 in images_b64:
+            if len(b64) * 3 // 4 <= per_image:
+                out.append(b64)
+                continue
+            try:
+                raw = base64.b64decode(b64)
+            except Exception:
+                out.append(b64)
+                continue
+            data, why = _shrink_image_bytes(raw, per_image)
+            if data is None:
+                log.warning(
+                    "vision-router: image of %d bytes was not shrunk (%s); sending it as it is",
+                    len(raw),
+                    why,
+                )
+                out.append(b64)
+            else:
+                log.info(
+                    "vision-router: shrank an image from %d to %d bytes (budget %d)",
+                    len(raw),
+                    len(data),
+                    per_image,
+                )
+                out.append(base64.b64encode(data).decode("ascii"))
+        return out
+
     async def _call_vision_ollama(
         self,
         user_message: dict,
@@ -745,61 +1152,32 @@ class Filter:
         if not self.valves.vision_model_id:
             return "VISION ERROR: No vision_model_id configured."
 
-        images_raw = (
-            images_override
-            if images_override is not None
-            else self._extract_base64_images(user_message)
-        )
-        if not images_raw:
-            return "VISION ERROR: Image detected but no base64 image payload was found to send to Ollama."
-
-        images_b64: list[str] = []
-        non_base64: list[str] = []
-        for img in images_raw:
-            if self._is_base64_image(img):
-                images_b64.append(self._normalize_base64(img))
-            else:
-                fetched = None
-                if self.valves.resolve_image_urls:
-                    fetched = await asyncio.to_thread(
-                        self._fetch_image_as_base64, str(img)
-                    )
-                if fetched:
-                    images_b64.append(fetched)
-                else:
-                    non_base64.append(img)
+        if images_override is not None:
+            images_b64 = [
+                self._normalize_base64(i)
+                for i in images_override
+                if isinstance(i, str) and i.strip()
+            ]
+        else:
+            images_b64, _failed = await self._resolve_message_images(user_message)
 
         if not images_b64:
-            examples = ", ".join([str(v)[:48] for v in non_base64[:3]])
-            hint = ""
-            if non_base64 and not self.valves.resolve_image_urls:
-                hint = " URL resolving is disabled; enable resolve_image_urls to fetch http(s) images."
             return (
-                "VISION ERROR: Image detected but no base64 image payload was found to send to Ollama. "
-                "Non-base64 image entries were provided. "
-                f"Examples: {examples}.{hint}"
+                "VISION ERROR: Image detected but no usable image payload was found "
+                "to send to the vision model."
             )
+
+        images_b64 = await asyncio.to_thread(self._shrink_for_backend, images_b64)
 
         user_text = self._get_user_text_only(user_message)
         prompt_base = prompt_override if prompt_override else self.valves.vision_prompt
 
         lang_hint = self._lang_hint(user_text)
-        prompt = f"{prompt_base}\n\nLANGUAGE:\n{lang_hint}\n\nUSER QUESTION:\n{user_text}"
+        prompt = (
+            f"{prompt_base}\n\nLANGUAGE:\n{lang_hint}\n\nUSER QUESTION:\n{user_text}"
+        )
         if extra_context:
             prompt += f"\n\nEXTRA CONTEXT:\n{extra_context}"
-
-        payload = {
-            "model": self.valves.vision_model_id,
-            "stream": False,
-            "messages": [{"role": "user", "content": prompt, "images": images_b64}],
-            "options": {"temperature": self.valves.temperature, "num_predict": int(getattr(self.valves, "max_output_tokens", 650) or 650)},
-        }
-
-        url = self.valves.ollama_base_url.rstrip("/") + "/api/chat"
-        data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            url, data=data, headers={"Content-Type": "application/json"}, method="POST"
-        )
 
         timeout_s = (
             int(timeout_override_s)
@@ -807,21 +1185,87 @@ class Filter:
             else int(self.valves.vision_timeout_s)
         )
 
-        try:
-            async with self._get_sem():
-                raw = await asyncio.to_thread(self._urlopen_text, req, timeout_s)
-            j = json.loads(raw)
-            return j.get("message", {}).get(
-                "content", f"VISION ERROR: Unexpected response: {j}"
+        notes = self._backend_notes()
+        mode = str(getattr(self.valves, "vision_thinking", "auto") or "auto").lower()
+        base = max(64, int(getattr(self.valves, "max_output_tokens", 2000) or 2000))
+        big = max(
+            base, int(getattr(self.valves, "max_output_tokens_retry", 4000) or 4000)
+        )
+
+        def think_for(escalated: bool) -> Optional[bool]:
+            if mode == "default" or notes.get("think_unsupported"):
+                return None
+            return False if (mode == "off" or escalated) else None
+
+        async def attempt(
+            budget: int, think: Optional[bool], t_out: int
+        ) -> Tuple[Optional[str], str, str]:
+            text, reason, err = await self._vision_http(
+                prompt, images_b64, budget, think, t_out
             )
-        except urllib.error.HTTPError as e:
-            try:
-                body = e.read().decode("utf-8", errors="replace")
-            except Exception:
-                body = ""
-            return f"VISION ERROR: HTTP {e.code} {e.reason}\n{body}"
-        except Exception as e:
-            return f"VISION ERROR: {repr(e)}"
+            if (
+                err
+                and think is not None
+                and "HTTP 400" in err
+                and "think" in err.lower()
+            ):
+                # this backend does not know the field: remember, ask again without it
+                notes["think_unsupported"] = True
+                text, reason, err = await self._vision_http(
+                    prompt, images_b64, budget, None, t_out
+                )
+            return text, reason, err
+
+        started_big = bool(notes.get("escalate"))
+        budget = big if started_big else base
+        top_cap = budget  # the largest output cap tried, for the failure message
+        # a larger output cap needs more time: double the timeout for it
+        text, reason, err = await attempt(
+            budget, think_for(started_big), timeout_s * 2 if started_big else timeout_s
+        )
+        if err:
+            return err
+
+        # An empty or cut-off answer usually means the model spent its output budget on reasoning.
+        # Ask once more: thinking off (if the backend allows it) and a larger budget.
+        if (
+            reason == "length"
+            and not started_big
+            and (big > base or think_for(True) is not None)
+        ):
+            log.warning(
+                "vision-router: vision answer %s at the %d-token cap; retrying once with %d tokens%s",
+                "empty" if not (text or "").strip() else "cut off",
+                budget,
+                big,
+                ", thinking off" if think_for(True) is False else "",
+            )
+            top_cap = big
+            t2, r2, e2 = await attempt(big, think_for(True), timeout_s * 2)
+            if not e2 and (t2 or "").strip():
+                if (
+                    (not (text or "").strip())
+                    or r2 != "length"
+                    or len(t2) > len(text or "")
+                ):
+                    text, reason, budget = t2, r2, big
+                    notes["escalate"] = True  # later calls start with the larger budget
+            elif e2 and not (text or "").strip():
+                return e2
+
+        if not (text or "").strip():
+            log.warning(
+                "vision-router: vision model returned an empty answer (stop=%s, cap=%d)",
+                reason or "unknown",
+                top_cap,
+            )
+            return (
+                "VISION ERROR: the vision model returned an empty answer "
+                f"(stop reason: {reason or 'unknown'}, output cap {top_cap} tokens)."
+            )
+        if reason == "length":
+            text = text.rstrip() + _TRUNCATED_NOTE
+        return text
 
     # ---------- verifier parsing (hard) ----------
     def _parse_verifier(self, txt: str) -> Tuple[bool, str, str]:
@@ -845,8 +1289,6 @@ class Filter:
             return False, "verifier_fail", risk
 
         return False, "verifier_ambiguous", risk
-
-    
 
     def _extract_missing_bullets(self, verifier_txt: str) -> List[str]:
         """Extracts the bullet list under MISSING: from the verifier output."""
@@ -931,7 +1373,8 @@ class Filter:
             for item in verifier_missing[:10]:
                 lines.append(f"- {item}")
         return "\n".join(lines)
-# ---------- per-image triple-pass ----------
+
+    # ---------- per-image triple-pass ----------
     async def _analyze_one_image(
         self,
         user_message: dict,
@@ -941,10 +1384,13 @@ class Filter:
     ) -> Dict[str, Any]:
         # status helper
         async def st(msg: str, done: bool = False):
-            if self.valves.status:
-                await __event_emitter__(
-                    {"type": "status", "data": {"description": msg, "done": done}}
-                )
+            if self.valves.status and __event_emitter__ is not None:
+                try:
+                    await __event_emitter__(
+                        {"type": "status", "data": {"description": msg, "done": done}}
+                    )
+                except Exception:
+                    pass
 
         timeout_img = (
             self.valves.per_image_timeout_s
@@ -958,6 +1404,24 @@ class Filter:
             images_override=[img_b64],
             timeout_override_s=timeout_img,
         )
+
+        # Backend failure: do not burn more passes on it, flag it clearly instead
+        if (vision_text or "").startswith("VISION ERROR"):
+            await st(f"{label}Vision backend error.", done=False)
+            return {
+                "vision_text": vision_text,
+                "score": 0,
+                "reasons": ["vision_error"],
+                "ocr_attach": "",
+                "verifier_text": "",
+                "verifier_ok": False,
+                "verifier_reason": "skipped_vision_error",
+                "verifier_risk": "UNKNOWN",
+                "gate_tripped": True,
+                "verifier_missing": [],
+                "ocr_present": False,
+                "vision_error": True,
+            }
 
         score, reasons = (100, ["quality_gate_disabled"])
         if self.valves.enable_quality_gate:
@@ -995,7 +1459,7 @@ class Filter:
                     images_override=[img_b64],
                     timeout_override_s=timeout_img,
                 )
-                ocr_attach = f"\n\nOCR-ONLY PASS RESULT:\n{ocr_only}"
+                ocr_attach = self._ocr_attach_text(ocr_only)
 
         # verifier pass
         verifier_text = ""
@@ -1003,7 +1467,17 @@ class Filter:
         verifier_reason = "verifier_disabled"
         verifier_risk = "UNKNOWN"
 
-        should_verifier = self.valves.enable_verifier_pass and (self.valves.verifier_mode == "always" or (self.valves.verifier_mode == "on_low_quality" and (score < self.valves.quality_threshold or ("bad_format" in reasons) or ("too_generic" in reasons))))
+        should_verifier = self.valves.enable_verifier_pass and (
+            self.valves.verifier_mode == "always"
+            or (
+                self.valves.verifier_mode == "on_low_quality"
+                and (
+                    score < self.valves.quality_threshold
+                    or ("bad_format" in reasons)
+                    or ("too_generic" in reasons)
+                )
+            )
+        )
 
         if should_verifier:
             await st(f"{label}Verifier pass…", done=False)
@@ -1046,6 +1520,14 @@ class Filter:
             "ocr_present": ocr_present,
         }
 
+    @staticmethod
+    def _ocr_attach_text(ocr_only: Optional[str]) -> str:
+        """Text to attach for an OCR-only pass; '' when the pass failed or found nothing."""
+        t = (ocr_only or "").strip()
+        if not t or t.startswith("VISION ERROR"):
+            return ""
+        return f"\n\nOCR-ONLY PASS RESULT:\n{ocr_only}"
+
     def _make_short_summary(self, blocks: List[Dict[str, Any]]) -> str:
         # very light summarizer without another LLM call:
         # extract SUMMARY section if present, else first 200 chars.
@@ -1059,18 +1541,641 @@ class Filter:
                 )
             lines.append(f"- Image {i}: {summ}")
         return "\n".join(lines)
+
+    # ---------- strip images from user message ----------
+    def _strip_images_from_message(self, msg: dict, label: str = "") -> int:
+        """Remove image payloads so text-only main models never see them.
+
+        Text-only models (or models without an mmproj) answer image input with errors
+        such as "image input is not supported". Non-image files (PDF, docs) are kept.
+        Returns the number of removed image items and, if `label` is given, leaves it
+        as a short text marker where the image used to be.
+        """
+        if not isinstance(msg, dict):
+            return 0
+        removed = 0
+
+        raw = msg.pop("images", None)
+        if isinstance(raw, list):
+            removed += len([i for i in raw if i])
+        elif raw:
+            removed += 1
+
+        files = msg.get("files")
+        if isinstance(files, list):
+            kept = [f for f in files if not self._is_image_file_entry(f)]
+            removed += len(files) - len(kept)
+            if kept:
+                msg["files"] = kept
+            else:
+                msg.pop("files", None)
+
+        annotate = bool(label) and bool(
+            getattr(self.valves, "annotate_stripped_images", True)
+        )
+        content = msg.get("content")
+        if isinstance(content, list):
+            kept_parts = [
+                p
+                for p in content
+                if not (isinstance(p, dict) and p.get("type") in self._IMAGE_PART_TYPES)
+            ]
+            removed += len(content) - len(kept_parts)
+            if removed and annotate:
+                kept_parts.append({"type": "text", "text": label})
+            elif not kept_parts:
+                kept_parts = [{"type": "text", "text": ""}]
+            msg["content"] = kept_parts
+        elif isinstance(content, str) and removed and annotate:
+            msg["content"] = (content + "\n\n" + label) if content.strip() else label
+        return removed
+
+    # ---------- bypass rules ----------
+    @staticmethod
+    def _csv(value: Any) -> List[str]:
+        if not isinstance(value, str):
+            return []
+        return [p.strip().lower() for p in value.split(",") if p.strip()]
+
+    def _bypass_reason(self, model: Optional[dict]) -> Optional[str]:
+        """Why this request must NOT be pre-processed (None = process it)."""
+        if not isinstance(model, dict):
+            return None
+        ids: List[str] = []
+        mid = model.get("id")
+        if isinstance(mid, str) and mid:
+            ids.append(mid)
+        info = model.get("info")
+        if isinstance(info, dict):
+            base = info.get("base_model_id")
+            if isinstance(base, str) and base:
+                ids.append(base)
+
+        skip_exact = {
+            str(x).strip().lower() for x in (self.valves.skip_reroute_models or [])
+        }
+        skip_exact.update(self._csv(self.valves.skip_model_ids))
+        skip_exact.discard("")
+        vision_id = (self.valves.vision_model_id or "").strip().lower()
+        patterns = self._csv(self.valves.native_vision_id_patterns)
+
+        for raw in ids:
+            low = raw.lower()
+            for s in skip_exact:
+                if low == s or low.startswith(s + "."):
+                    return f"skip_list:{raw}"
+            if vision_id and low == vision_id:
+                return f"vision_model:{raw}"
+            for p in patterns:
+                if p in low:
+                    return f"native_vision_pattern:{p}"
+        if self.valves.skip_pipe_models and isinstance(model.get("pipe"), dict):
+            return "pipe"
+        return None
+
+    # ---------- analysis cache (image hash -> analysis block) ----------
+    @staticmethod
+    def _img_key(b64: str) -> str:
+        return hashlib.sha256(b64.encode("ascii", errors="ignore")).hexdigest()[:32]
+
+    @staticmethod
+    def _q_key(text: str) -> str:
+        """Short fingerprint of a question (case and spacing ignored)."""
+        norm = " ".join((text or "").lower().split())
+        return hashlib.sha256(norm.encode("utf-8", errors="ignore")).hexdigest()[:12]
+
+    def _cache_get(
+        self, key: str, qk: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Stored analysis for an image. With ``qk`` the stored question must match too."""
+        ent = self._CACHE.get(key)
+        if not ent:
+            return None
+        ttl = int(getattr(self.valves, "cache_ttl_s", 0) or 0)
+        if ttl > 0 and (time.time() - ent["ts"]) > ttl:
+            self._CACHE.pop(key, None)
+            return None
+        if ent.get("model") != self.valves.vision_model_id:
+            return None
+        if ent.get("fmt") != _CACHE_FORMAT:
+            return None
+        if qk is not None and ent.get("qk") != qk:
+            return None
+        if not str((ent.get("block") or {}).get("vision_text") or "").strip():
+            self._CACHE.pop(key, None)  # never serve an empty analysis
+            return None
+        self._CACHE.move_to_end(key)
+        return ent["block"]
+
+    def _cache_put(self, key: str, block: Dict[str, Any], qk: str = "") -> None:
+        cap = int(getattr(self.valves, "cache_max_entries", 0) or 0)
+        if cap <= 0:
+            return
+        self._CACHE[key] = {
+            "block": block,
+            "ts": time.time(),
+            "model": self.valves.vision_model_id,
+            "fmt": _CACHE_FORMAT,
+            "qk": qk,
+        }
+        self._CACHE.move_to_end(key)
+        while len(self._CACHE) > cap:
+            self._CACHE.popitem(last=False)
+
+    async def _analyze_cached(
+        self,
+        msg: dict,
+        img: str,
+        emitter: Optional[Callable[[Any], Awaitable[None]]],
+        label: str = "",
+        same_question_only: bool = False,
+    ) -> Tuple[Dict[str, Any], bool]:
+        """Analysis block for one image (from the cache when possible). -> (block, was_cached)
+
+        ``same_question_only``: for the newest message, reuse a stored analysis only if it
+        was made for the same question (the vision prompt is question-aware, and a new
+        question may need another pass, e.g. text reading). Images of earlier messages
+        always reuse what was stored.
+        """
+        key = self._img_key(img)
+        qk = self._q_key(self._get_user_text_only(msg))
+        hit = self._cache_get(key, qk if same_question_only else None)
+        if hit is not None:
+            return hit, True
+        block = await self._analyze_one_image(msg, img, emitter, label=label)
+        if not block.get("vision_error"):
+            self._cache_put(key, block, qk)
+        return block, False
+
+    # ---------- formatting helpers for the injected message ----------
+    @staticmethod
+    def _fmt_error_note(b: Dict[str, Any]) -> str:
+        err = " ".join(str(b.get("vision_text") or "").split())[:300]
+        return (
+            f"VISION ANALYSIS FAILED ({err}). Do NOT guess what the image shows. "
+            "Tell the user the image could not be analyzed right now and suggest trying again."
+        )
+
+    def _fmt_chunk(self, name: str, b: Dict[str, Any]) -> str:
+        """One analysis block (layout of the legacy sequential mode)."""
+        if b.get("vision_error"):
+            return f"VISION ANALYSIS RESULT ({name}): {self._fmt_error_note(b)}"
+        chunk = (
+            f"VISION ANALYSIS RESULT ({name}, score={b.get('score')}, reasons={b.get('reasons')}):\n"
+            f"{b.get('vision_text','')}"
+        )
+        if b.get("ocr_attach"):
+            chunk += f"\n{b['ocr_attach']}"
+        if b.get("verifier_text"):
+            chunk += (
+                f"\n\nVERIFIER RESULT ({b.get('verifier_reason')}, risk={b.get('verifier_risk')}):\n"
+                f"{b.get('verifier_text','')}"
+            )
+        return chunk
+
+    # ---------- newest user message ----------
+    async def _run_current(
+        self,
+        user_message: dict,
+        user_text: str,
+        imgs: List[str],
+        ords: List[int],
+        show_ord: bool,
+        emitter: Optional[Callable[[Any], Awaitable[None]]],
+        st: Callable[..., Awaitable[None]],
+    ) -> Dict[str, Any]:
+        """Analyze the images of the newest user message (last / sequential / block)."""
+        instr = self.valves.main_model_instruction
+        res: Dict[str, Any] = {
+            "core": "",
+            "meta_type": "photo",
+            "any_gate": False,
+            "missing": [],
+            "n": 0,
+            "any_ocr": False,
+            "hits": 0,
+            "ran": 0,
+            "errors": 0,
+            "analyzed_ords": [],
+            "first_text": "",
+            "first_ocr": "",
+            "status": "Vision injected. Continuing with main model.",
+        }
+        ord_of = {img: ords[pos] for pos, img in enumerate(imgs)}
+        selected, block_reason = self._select_images_by_strategy(imgs)
+
+        # If too many images, block with a clear instruction (no crashes)
+        if block_reason:
+            qlim = self._queue_limit()
+            res["core"] = (
+                f"{instr}\n"
+                f"VISION ROUTER NOTICE: {block_reason}.\n"
+                f"Please resend **{qlim} or fewer** images (or crop to the relevant region).\n"
+                "If you need multi-image reasoning, set multi_image_strategy to 'sequential' (power-user).\n"
+            )
+            res["n"] = len(imgs)
+            res["status"] = "Too many images → asked user to resend fewer."
+            return res
+
+        strat = self.valves.multi_image_strategy
+
+        # --- SEQUENTIAL MODE (per-image triple-pass) ---
+        if strat == "sequential":
+            n = len(selected)
+            await st(f"Sequential vision: processing {n} image(s)…", done=False)
+
+            blocks: List[Dict[str, Any]] = []
+            parts: List[str] = []
+            missing_all: List[str] = []
+
+            for i, img in enumerate(selected, start=1):
+                b, hit = await self._analyze_cached(
+                    user_message,
+                    img,
+                    emitter,
+                    label=f"[{i}/{n}] ",
+                    same_question_only=True,
+                )
+                blocks.append(b)
+                res["hits"] += 1 if hit else 0
+                res["ran"] += 0 if hit else 1
+                res["errors"] += 1 if b.get("vision_error") else 0
+                res["any_gate"] = res["any_gate"] or bool(b.get("gate_tripped"))
+                res["any_ocr"] = res["any_ocr"] or bool(b.get("ocr_present"))
+                missing_all.extend(b.get("verifier_missing") or [])
+                res["analyzed_ords"].append(ord_of[img])
+                parts.append(self._fmt_chunk(f"Image {ord_of[img]}", b))
+
+            merged_summary = ""
+            if self.valves.sequential_include_summary:
+                merged_summary = "\n\nMERGED SUMMARY:\n" + self._make_short_summary(
+                    blocks
+                )
+
+            first_v = blocks[0].get("vision_text", "") if blocks else ""
+            first_o = blocks[0].get("ocr_attach", "") if blocks else ""
+            res["first_text"], res["first_ocr"] = first_v, first_o
+            res["meta_type"] = self._guess_meta_type(user_text, first_v, first_o)
+            res["missing"] = list(
+                dict.fromkeys(
+                    [m for m in missing_all if isinstance(m, str) and m.strip()]
+                )
+            )
+            res["n"] = n
+
+            extra = f"\n\n{self.valves.clarify_instruction}" if res["any_gate"] else ""
+            res["core"] = (
+                f"{instr}{extra}\n\n"
+                f"SEQUENTIAL MODE: {n} image(s) processed (queue_limit={self._queue_limit()}, hard_cap={self.HARD_MAX_IMAGES}).\n\n"
+                + "\n\n---\n\n".join(parts)
+                + merged_summary
+            )
+            res["status"] = "Sequential vision injected. Continuing with main model."
+            return res
+
+        # --- LAST MODE (single image) ---
+        if strat == "last":
+            await st("Vision analysis (last image)…", done=False)
+            img = selected[-1]
+            b, hit = await self._analyze_cached(
+                user_message, img, emitter, label="", same_question_only=True
+            )
+            res["hits"] = 1 if hit else 0
+            res["ran"] = 0 if hit else 1
+            res["errors"] = 1 if b.get("vision_error") else 0
+            res["analyzed_ords"] = [ord_of[img]]
+            res["first_text"] = b.get("vision_text", "")
+            res["first_ocr"] = b.get("ocr_attach", "")
+            res["meta_type"] = self._guess_meta_type(
+                user_text, b.get("vision_text", ""), b.get("ocr_attach", "")
+            )
+            res["missing"] = b.get("verifier_missing") or []
+            res["n"] = 1
+            res["any_gate"] = bool(b.get("gate_tripped"))
+            res["any_ocr"] = bool(b.get("ocr_present"))
+
+            extra = f"\n\n{self.valves.clarify_instruction}" if res["any_gate"] else ""
+            which = f"IMAGE {ord_of[img]}, " if show_ord else ""
+            if b.get("vision_error"):
+                text = f"{self._fmt_error_note(b)}\n"
+            else:
+                text = (
+                    f"VISION ANALYSIS ({which}model={self.valves.vision_model_id}, score={b.get('score')}, reasons={b.get('reasons')}):\n"
+                    f"{b.get('vision_text','')}\n"
+                )
+                if b.get("ocr_attach"):
+                    text += f"{b['ocr_attach']}\n"
+                if b.get("verifier_text"):
+                    text += (
+                        f"\nVERIFIER RESULT ({b.get('verifier_reason')}, risk={b.get('verifier_risk')}):\n"
+                        f"{b.get('verifier_text','')}\n"
+                    )
+            res["core"] = f"{instr}{extra}\n\n{text}"
+            res["status"] = "Vision injected. Continuing with main model."
+            return res
+
+        # --- BLOCK MODE (send selected images as one pack; power-user) ---
+        await st(f"Block-mode vision (pack of {len(selected)} image(s))…", done=False)
+        res["analyzed_ords"] = [ord_of[i] for i in selected]
+        res["n"] = len(selected)
+        res["ran"] = 1
+
+        vision_text = await self._call_vision_ollama(
+            user_message,
+            images_override=selected,
+            timeout_override_s=int(self.valves.vision_timeout_s),
+        )
+        if (vision_text or "").startswith("VISION ERROR"):
+            res["errors"] = 1
+            res["any_gate"] = True
+            res["core"] = (
+                f"{instr}\n\n{self._fmt_error_note({'vision_text': vision_text})}\n"
+            )
+            res["status"] = "Vision backend error. Continuing with main model."
+            return res
+
+        score, reasons = (100, ["quality_gate_disabled"])
+        if self.valves.enable_quality_gate:
+            score, reasons = self._quality_score(vision_text)
+
+        if (
+            self.valves.enable_quality_gate
+            and self.valves.enable_vision_retry
+            and score < self.valves.quality_threshold
+        ):
+            retry_text = await self._call_vision_ollama(
+                user_message,
+                prompt_override=self.valves.repair_prompt,
+                images_override=selected,
+                timeout_override_s=int(self.valves.vision_timeout_s),
+            )
+            score2, reasons2 = self._quality_score(retry_text)
+            if score2 > score:
+                vision_text, score, reasons = retry_text, score2, reasons2
+
+        ocr_attach = ""
+        if self.valves.enable_ocr_focus_pass:
+            ocr_section = self._extract_section(vision_text, "OCR")
+            if (len((ocr_section or "").strip()) < 10) and self._likely_text_request(
+                user_text
+            ):
+                ocr_only = await self._call_vision_ollama(
+                    user_message,
+                    prompt_override=self.valves.ocr_focus_prompt,
+                    images_override=selected,
+                    timeout_override_s=int(self.valves.vision_timeout_s),
+                )
+                ocr_attach = self._ocr_attach_text(ocr_only)
+
+        verifier_text = ""
+        verifier_ok = True
+        verifier_reason = "verifier_disabled"
+        verifier_risk = "UNKNOWN"
+
+        should_verifier = self.valves.enable_verifier_pass and (
+            self.valves.verifier_mode == "always"
+            or (
+                self.valves.verifier_mode == "on_low_quality"
+                and (
+                    score < self.valves.quality_threshold
+                    or "bad_format" in reasons
+                    or "too_generic" in reasons
+                )
+            )
+        )
+
+        if should_verifier:
+            verifier_text = await self._call_vision_ollama(
+                user_message,
+                prompt_override=self.valves.verifier_prompt,
+                extra_context=f"CANDIDATE VISION ANALYSIS:\n{vision_text}",
+                images_override=selected,
+                timeout_override_s=int(self.valves.vision_timeout_s),
+            )
+            verifier_ok, verifier_reason, verifier_risk = self._parse_verifier(
+                verifier_text
+            )
+
+        gate_tripped = (
+            self.valves.enable_quality_gate and score < self.valves.quality_threshold
+        ) or (not verifier_ok)
+        base_ocr = self._extract_section(vision_text, "OCR")
+        res["missing"] = self._extract_missing_bullets(verifier_text)
+        res["any_ocr"] = bool((base_ocr or "").strip()) or bool(
+            (ocr_attach or "").strip()
+        )
+        res["any_gate"] = bool(gate_tripped)
+        res["first_text"], res["first_ocr"] = vision_text, ocr_attach
+        res["meta_type"] = self._guess_meta_type(user_text, vision_text, ocr_attach)
+
+        extra = f"\n\n{self.valves.clarify_instruction}" if gate_tripped else ""
+        text = (
+            f"{instr}{extra}\n\n"
+            f"BLOCK MODE (multi-image pack): count={len(selected)} (queue_limit={self._queue_limit()}, hard_cap={self.HARD_MAX_IMAGES})\n\n"
+            f"VISION ANALYSIS (model={self.valves.vision_model_id}, score={score}, reasons={reasons}):\n{vision_text}\n"
+        )
+        if ocr_attach:
+            text += f"{ocr_attach}\n"
+        if verifier_text:
+            text += f"\nVERIFIER RESULT ({verifier_reason}, risk={verifier_risk}):\n{verifier_text}\n"
+        res["core"] = text
+        res["status"] = "Block-mode vision injected. Continuing with main model."
+        return res
+
+    # ---------- images of EARLIER user messages ----------
+    async def _run_history(
+        self,
+        items: List[Dict[str, Any]],
+        budget: int,
+        emitter: Optional[Callable[[Any], Awaitable[None]]],
+        st: Callable[..., Awaitable[None]],
+        reask_msg: Optional[dict] = None,
+        reask_ords: Optional[set] = None,
+    ) -> Dict[str, Any]:
+        """Analysis entries for images that were sent in earlier turns (cache first).
+
+        ``reask_msg``: the newest user message when it carries no image of its own. For the
+        images listed in ``reask_ords`` the vision model is asked again with THAT question,
+        unless the stored analysis was made for the same question. A failed re-ask falls
+        back to the stored analysis.
+        """
+        res: Dict[str, Any] = {
+            "entries": [],
+            "analyzed_ords": [],
+            "hits": 0,
+            "ran": 0,
+            "errors": 0,
+            "reasked": 0,
+            "any_gate": False,
+            "any_ocr": False,
+            "first_text": "",
+            "first_ocr": "",
+        }
+        policy = self.valves.history_images
+        new_q = self._get_user_text_only(reask_msg) if reask_msg else ""
+        for it in items:
+            k = it["ord"]
+            key = self._img_key(it["img"])
+            b = self._cache_get(key)
+            hit = b is not None
+            reasked = False
+            if (
+                policy == "analyze_missing"
+                and reask_ords
+                and k in reask_ords
+                and new_q.strip()
+            ):
+                qk_now = self._q_key(new_q)
+                if self._cache_get(key, qk_now) is None:
+                    await st(
+                        f"Earlier image {k}: looking at it again for your new question…",
+                        done=False,
+                    )
+                    nb = await self._analyze_one_image(
+                        reask_msg, it["img"], emitter, label=f"[earlier image {k}] "
+                    )
+                    if not nb.get("vision_error"):
+                        self._cache_put(key, nb, qk_now)
+                        b, hit, reasked = nb, False, True
+                    elif b is None:
+                        b, hit = nb, False
+            if b is None and policy == "analyze_missing":
+                await st(
+                    f"Earlier image {k}: no saved analysis yet → analyzing…",
+                    done=False,
+                )
+                b, hit = await self._analyze_cached(
+                    it["msg"], it["img"], emitter, label=f"[earlier image {k}] "
+                )
+            if b is None:
+                continue
+            res["analyzed_ords"].append(k)
+            res["hits"] += 1 if hit else 0
+            res["ran"] += 0 if hit else 1
+            res["reasked"] += 1 if reasked else 0
+            if b.get("vision_error"):
+                res["errors"] += 1
+                res["entries"].append(f"IMAGE {k}: {self._fmt_error_note(b)}")
+                continue
+            res["any_gate"] = res["any_gate"] or bool(b.get("gate_tripped"))
+            res["any_ocr"] = res["any_ocr"] or bool(b.get("ocr_present"))
+            tag = ", looked at again for the latest question" if reasked else ""
+            if b.get("gate_tripped"):
+                tag += ", low-confidence analysis"
+            txt = (
+                f"IMAGE {k} (sent in an earlier message{tag}; score={b.get('score')}):\n"
+                f"{b.get('vision_text','')}"
+            )
+            if b.get("ocr_attach"):
+                txt += f"\n{b['ocr_attach']}"
+            res["entries"].append(self._trim(txt, budget))
+            res["first_text"] = b.get("vision_text", "")
+            res["first_ocr"] = b.get("ocr_attach", "")
+        return res
+
+    # ---------- placement of the injected message ----------
+    def _inject_message(self, messages: list, injected: dict) -> None:
+        if (
+            self.valves.injection_position == "first_system"
+            and injected.get("role") == "system"
+        ):
+            first = messages[0] if messages else None
+            if isinstance(first, dict) and first.get("role") == "system":
+                c = first.get("content")
+                if isinstance(c, str):
+                    first["content"] = (
+                        (c + "\n\n" + injected["content"])
+                        if c.strip()
+                        else injected["content"]
+                    )
+                    return
+                if isinstance(c, list):
+                    c.append({"type": "text", "text": "\n\n" + injected["content"]})
+                    return
+            messages.insert(0, injected)
+            return
+
+        # legacy: right before the last user message
+        try:
+            idx = len(messages) - 1
+            while idx >= 0 and not (
+                isinstance(messages[idx], dict) and messages[idx].get("role") == "user"
+            ):
+                idx -= 1
+            if idx >= 0:
+                messages.insert(idx, injected)
+            else:
+                messages.append(injected)
+        except Exception:
+            messages.append(injected)
+
+    # ---------- last resort ----------
+    def _emergency_strip(self, body: Any) -> None:
+        """The router crashed: still make sure no raw image reaches a text-only model."""
+        try:
+            msgs = body.get("messages") if isinstance(body, dict) else None
+            if not isinstance(msgs, list):
+                return
+            removed = 0
+            for m in msgs:
+                if (
+                    isinstance(m, dict)
+                    and m.get("role") == "user"
+                    and self._image_candidates(m)
+                ):
+                    removed += self._strip_images_from_message(
+                        m, "[image removed: the vision router failed]"
+                    )
+            if removed:
+                msgs.insert(
+                    0,
+                    {
+                        "role": "system",
+                        "content": (
+                            "VISION ROUTER ERROR: the user attached image(s) but the vision router "
+                            "failed, so the image(s) were removed. Do NOT guess their content; tell "
+                            "the user the image could not be analyzed and suggest trying again."
+                        ),
+                    },
+                )
+        except Exception:
+            pass
+
     # ---------- main inlet ----------
     async def inlet(
         self,
         body: dict,
-        __event_emitter__: Callable[[Any], Awaitable[None]],
+        __event_emitter__: Optional[Callable[[Any], Awaitable[None]]] = None,
         __model__: Optional[dict] = None,
         __user__: Optional[dict] = None,
     ) -> dict:
-        # bypass
-        if __model__ and __model__.get("id") in self.valves.skip_reroute_models:
+        try:
+            return await self._inlet_impl(body, __event_emitter__, __model__, __user__)
+        except Exception as e:  # never break a chat because of the vision router
+            log.exception("vision-router: unexpected error: %r", e)
+            try:
+                skip = self._bypass_reason(__model__)
+            except Exception:
+                skip = "error"
+            if not skip:
+                self._emergency_strip(body)
             return body
-        if __model__ and __model__.get("id") == self.valves.vision_model_id:
+
+    async def _inlet_impl(
+        self,
+        body: dict,
+        __event_emitter__: Optional[Callable[[Any], Awaitable[None]]],
+        __model__: Optional[dict],
+        __user__: Optional[dict],
+    ) -> dict:
+        if not isinstance(body, dict):
+            return body
+
+        # bypass: native vision models, pipes, explicit skip lists
+        reason = self._bypass_reason(__model__)
+        if reason:
+            if self.valves.debug_log:
+                log.info("vision-router: bypass (%s)", reason)
             return body
 
         # role gating
@@ -1081,231 +2186,240 @@ class Filter:
             if role == "user" and not self.valves.enabled_for_users:
                 return body
 
-        messages = body.get("messages") or []
-        if not messages:
+        messages = body.get("messages")
+        if not isinstance(messages, list) or not messages:
             return body
 
-        user_message = get_last_user_message_item(messages)
-        if not user_message or not self._has_images(user_message):
+        user_idx = [
+            i
+            for i, m in enumerate(messages)
+            if isinstance(m, dict) and m.get("role") == "user"
+        ]
+        # Open WebUI resends the WHOLE chat on every turn: look at every user message,
+        # not only the newest one (otherwise old images reach the text model).
+        img_idx = [i for i in user_idx if self._has_images(messages[i])]
+        if not img_idx:
             return body
+        last_user = user_idx[-1]
 
-        # helper: insert injected message right before last user msg
-        def _insert(messages_list: list, injected_msg: dict) -> None:
-            try:
-                idx = len(messages_list) - 1
-                while idx >= 0 and messages_list[idx].get("role") != "user":
-                    idx -= 1
-                if idx >= 0:
-                    messages_list.insert(idx, injected_msg)
-                else:
-                    messages_list.append(injected_msg)
-            except Exception:
-                messages_list.append(injected_msg)
-
-        async def st(msg: str, done: bool = False):
-            if self.valves.status:
-                await __event_emitter__({"type": "status", "data": {"description": msg, "done": done}})
-
-        # Extract / select images
-        all_imgs = self._extract_base64_images(user_message)
-        selected_imgs, block_reason = self._select_images_by_strategy(all_imgs)
-
-        # If too many images, block with a clear instruction (no crashes)
-        if block_reason:
-            qlim = self._queue_limit()
-            content = (
-                f"{self.valves.main_model_instruction}\n"
-                f"VISION ROUTER NOTICE: {block_reason}.\n"
-                f"Please resend **{qlim} or fewer** images (or crop to the relevant region).\n"
-                "If you need multi-image reasoning, set multi_image_strategy to 'sequential' (power-user).\n"
-            )
-            suite_marker = self._suite_marker("photo", False, [], len(all_imgs) or 0, False)
-            content = self._trim(content + "\n\n" + suite_marker, int(self.valves.max_injected_chars))
-            injected = {"role": self.valves.inject_as_role, "content": content}
-            _insert(messages, injected)
-            body["messages"] = messages
-            await st("Too many images → asked user to resend fewer.", done=True)
-            return body
-
-        strat = self.valves.multi_image_strategy
-        user_text = self._get_user_text_only(user_message)
-
-        # --- SEQUENTIAL MODE (per-image triple-pass) ---
-        if strat == "sequential":
-            n = len(selected_imgs)
-            await st(f"Sequential vision: processing {n} image(s)…", done=False)
-
-            blocks: List[Dict[str, Any]] = []
-            parts: List[str] = []
-            any_gate = False
-            missing_all: List[str] = []
-            any_ocr = False
-
-            for i, img in enumerate(selected_imgs, start=1):
-                b = await self._analyze_one_image(user_message, img, __event_emitter__, label=f"[{i}/{n}] ")
-                blocks.append(b)
-                any_gate = any_gate or bool(b.get("gate_tripped"))
-                any_ocr = any_ocr or bool(b.get("ocr_present"))
-                missing_all.extend(b.get("verifier_missing") or [])
-
-                chunk = (
-                    f"VISION ANALYSIS RESULT (Image {i}, score={b.get('score')}, reasons={b.get('reasons')}):\n"
-                    f"{b.get('vision_text','')}"
-                )
-                if b.get("ocr_attach"):
-                    chunk += f"\n{b['ocr_attach']}"
-                if b.get("verifier_text"):
-                    chunk += (
-                        f"\n\nVERIFIER RESULT ({b.get('verifier_reason')}, risk={b.get('verifier_risk')}):\n"
-                        f"{b.get('verifier_text','')}"
+        async def st(msg: str, done: bool = False) -> None:
+            if self.valves.status and __event_emitter__ is not None:
+                try:
+                    await __event_emitter__(
+                        {"type": "status", "data": {"description": msg, "done": done}}
                     )
-                parts.append(chunk)
+                except Exception:
+                    pass
 
-            merged_summary = ""
-            if self.valves.sequential_include_summary:
-                merged_summary = "\n\nMERGED SUMMARY:\n" + self._make_short_summary(blocks)
+        # resolve every image of every affected message to base64
+        resolved: Dict[int, List[str]] = {}
+        failed: Dict[int, int] = {}
+        for i in img_idx:
+            resolved[i], failed[i] = await self._resolve_message_images(messages[i])
 
-            first_v = blocks[0].get("vision_text", "") if blocks else ""
-            first_o = blocks[0].get("ocr_attach", "") if blocks else ""
-            meta_type = self._guess_meta_type(user_text, first_v, first_o)
+        # conversation-wide numbering, oldest first: IMAGE 1, IMAGE 2, ...
+        ords: Dict[int, List[int]] = {}
+        counter = 0
+        for i in img_idx:
+            n_i = len(resolved[i]) + failed[i]
+            ords[i] = list(range(counter + 1, counter + n_i + 1))
+            counter += n_i
+        total_images = counter
 
-            missing_dedup = list(dict.fromkeys([m for m in missing_all if isinstance(m, str) and m.strip()]))
-
-            suite_marker = self._suite_marker(meta_type, any_gate, missing_dedup, n, any_ocr)
-
-            extra = f"\n\n{self.valves.clarify_instruction}" if any_gate else ""
-            content = (
-                f"{self.valves.main_model_instruction}{extra}\n\n"
-                f"SEQUENTIAL MODE: {n} image(s) processed (queue_limit={self._queue_limit()}, hard_cap={self.HARD_MAX_IMAGES}).\n\n"
-                + "\n\n---\n\n".join(parts)
-                + merged_summary
-                + "\n\n" + suite_marker
-            )
-            content = self._trim(content, int(self.valves.max_injected_chars))
-            injected = {"role": self.valves.inject_as_role, "content": content}
-            _insert(messages, injected)
-            body["messages"] = messages
-            await st("Sequential vision injected. Continuing with main model.", done=True)
-            return body
-
-        # --- LAST MODE (single image) ---
-        if strat == "last":
-            await st("Vision analysis (last image)…", done=False)
-            b = await self._analyze_one_image(user_message, selected_imgs[-1], __event_emitter__, label="")
-            meta_type = self._guess_meta_type(user_text, b.get("vision_text",""), b.get("ocr_attach",""))
-            suite_marker = self._suite_marker(
-                meta_type,
-                bool(b.get("gate_tripped")),
-                b.get("verifier_missing") or [],
-                1,
-                bool(b.get("ocr_present")),
+        if self.valves.debug_log:
+            log.info(
+                "vision-router[debug]: roles=%s image_messages=%s resolved=%s failed=%s",
+                [m.get("role") if isinstance(m, dict) else "?" for m in messages],
+                img_idx,
+                {i: len(v) for i, v in resolved.items()},
+                failed,
             )
 
-            extra = f"\n\n{self.valves.clarify_instruction}" if b.get("gate_tripped") else ""
-            content = (
-                f"{self.valves.main_model_instruction}{extra}\n\n"
-                f"VISION ANALYSIS (model={self.valves.vision_model_id}, score={b.get('score')}, reasons={b.get('reasons')}):\n"
-                f"{b.get('vision_text','')}\n"
-            )
-            if b.get("ocr_attach"):
-                content += f"{b['ocr_attach']}\n"
-            if b.get("verifier_text"):
-                content += (
-                    f"\nVERIFIER RESULT ({b.get('verifier_reason')}, risk={b.get('verifier_risk')}):\n"
-                    f"{b.get('verifier_text','')}\n"
-                )
-            content += f"\n{suite_marker}"
-            content = self._trim(content, int(self.valves.max_injected_chars))
-            injected = {"role": self.valves.inject_as_role, "content": content}
-            _insert(messages, injected)
-            body["messages"] = messages
-            await st("Vision injected. Continuing with main model.", done=True)
-            return body
+        user_message = messages[last_user]
+        user_text = self._get_user_text_only(user_message)
+        instr = self.valves.main_model_instruction
 
-        # --- BLOCK MODE (send selected images as one pack; power-user) ---
-        await st(f"Block-mode vision (pack of {len(selected_imgs)} image(s))…", done=False)
-
-        vision_text = await self._call_vision_ollama(
-            user_message,
-            images_override=selected_imgs,
-            timeout_override_s=int(self.valves.vision_timeout_s),
-        )
-        score, reasons = (100, ["quality_gate_disabled"])
-        if self.valves.enable_quality_gate:
-            score, reasons = self._quality_score(vision_text)
-
-        if self.valves.enable_quality_gate and self.valves.enable_vision_retry and score < self.valves.quality_threshold:
-            retry_text = await self._call_vision_ollama(
+        # --- newest user message ---
+        cur: Optional[Dict[str, Any]] = None
+        if resolved.get(last_user):
+            await st("Vision analysis…", done=False)
+            cur = await self._run_current(
                 user_message,
-                prompt_override=self.valves.repair_prompt,
-                images_override=selected_imgs,
-                timeout_override_s=int(self.valves.vision_timeout_s),
+                user_text,
+                resolved[last_user],
+                ords[last_user],
+                total_images > 1,
+                __event_emitter__,
+                st,
             )
-            score2, reasons2 = self._quality_score(retry_text)
-            if score2 > score:
-                vision_text, score, reasons = retry_text, score2, reasons2
 
-        ocr_attach = ""
-        if self.valves.enable_ocr_focus_pass:
-            ocr_section = self._extract_section(vision_text, "OCR")
-            if (len((ocr_section or "").strip()) < 10) and self._likely_text_request(user_text):
-                ocr_only = await self._call_vision_ollama(
-                    user_message,
-                    prompt_override=self.valves.ocr_focus_prompt,
-                    images_override=selected_imgs,
-                    timeout_override_s=int(self.valves.vision_timeout_s),
-                )
-                ocr_attach = f"\n\nOCR-ONLY PASS RESULT:\n{ocr_only}"
+        # --- earlier user messages ---
+        hist_items: List[Dict[str, Any]] = []
+        omitted: List[int] = []
+        if self.valves.history_images != "off":
+            for i in img_idx:
+                if i == last_user:
+                    continue
+                sel, blocked = self._select_images_by_strategy(resolved[i])
+                for pos, img in enumerate(resolved[i]):
+                    k = ords[i][pos]
+                    if blocked or img not in sel:
+                        omitted.append(k)
+                    else:
+                        hist_items.append(
+                            {"ord": k, "msg": messages[i], "img": img, "idx": i}
+                        )
+            keep = max(0, int(self.valves.max_history_images))
+            if len(hist_items) > keep:
+                omitted.extend(d["ord"] for d in hist_items[: len(hist_items) - keep])
+                hist_items = hist_items[len(hist_items) - keep :]
 
-        verifier_text = ""
-        verifier_ok = True
-        verifier_reason = "verifier_disabled"
-        verifier_risk = "UNKNOWN"
+        # follow-up without a new image: which earlier images get looked at again
+        reask_ords: set = set()
+        if hist_items and not resolved.get(last_user):
+            n_reask = max(0, int(self.valves.reask_earlier_images))
+            window = max(0, int(self.valves.reask_window_turns))
+            for d in reversed(hist_items):
+                if len(reask_ords) >= n_reask:
+                    break
+                age = len(user_idx) - 1 - user_idx.index(d["idx"])
+                if age <= window:
+                    reask_ords.add(d["ord"])
 
-        should_verifier = self.valves.enable_verifier_pass and (
-            self.valves.verifier_mode == "always"
-            or (self.valves.verifier_mode == "on_low_quality" and (score < self.valves.quality_threshold or "bad_format" in reasons or "too_generic" in reasons))
-        )
-
-        if should_verifier:
-            verifier_text = await self._call_vision_ollama(
-                user_message,
-                prompt_override=self.valves.verifier_prompt,
-                extra_context=f"CANDIDATE VISION ANALYSIS:\n{vision_text}",
-                images_override=selected_imgs,
-                timeout_override_s=int(self.valves.vision_timeout_s),
+        hist: Optional[Dict[str, Any]] = None
+        if hist_items:
+            limit = int(self.valves.max_injected_chars)
+            budget = max(800, limit // (len(hist_items) + 1)) if limit > 0 else 0
+            hist = await self._run_history(
+                hist_items,
+                budget,
+                __event_emitter__,
+                st,
+                reask_msg=user_message if reask_ords else None,
+                reask_ords=reask_ords,
             )
-            verifier_ok, verifier_reason, verifier_risk = self._parse_verifier(verifier_text)
 
-        gate_tripped = (self.valves.enable_quality_gate and score < self.valves.quality_threshold) or (not verifier_ok)
-        verifier_missing = self._extract_missing_bullets(verifier_text)
-        base_ocr = self._extract_section(vision_text, "OCR")
-        ocr_present = bool((base_ocr or "").strip()) or bool((ocr_attach or "").strip())
+        # --- notices ---
+        notices: List[str] = []
+        unreadable = [
+            k for i in img_idx for k in ords[i][len(resolved[i]) :] if failed[i] > 0
+        ]
+        if unreadable:
+            names = ", ".join(f"IMAGE {k}" for k in unreadable)
+            notices.append(
+                f"NOTE: {len(unreadable)} attached image(s) could not be loaded ({names}: file missing, "
+                "download failed or unsupported format) and were NOT analyzed. Do not guess their "
+                "content; ask the user to upload them again."
+            )
+        if omitted:
+            names = ", ".join(f"IMAGE {k}" for k in sorted(omitted))
+            notices.append(
+                f"NOTE: {names} (older / not selected by the multi_image_strategy) were not analyzed in this request."
+            )
 
-        meta_type = self._guess_meta_type(user_text, vision_text, ocr_attach)
-        suite_marker = self._suite_marker(
-            meta_type,
-            bool(gate_tripped),
-            verifier_missing,
-            len(selected_imgs),
-            ocr_present,
-        )
+        # --- compose the injected message ---
+        analyzed: List[int] = []
+        if cur:
+            analyzed.extend(cur["analyzed_ords"])
+        if hist:
+            analyzed.extend(hist["analyzed_ords"])
 
-        extra = f"\n\n{self.valves.clarify_instruction}" if gate_tripped else ""
-        content = (
-            f"{self.valves.main_model_instruction}{extra}\n\n"
-            f"BLOCK MODE (multi-image pack): count={len(selected_imgs)} (queue_limit={self._queue_limit()}, hard_cap={self.HARD_MAX_IMAGES})\n\n"
-            f"VISION ANALYSIS (model={self.valves.vision_model_id}, score={score}, reasons={reasons}):\n{vision_text}\n"
-        )
-        if ocr_attach:
-            content += f"{ocr_attach}\n"
-        if verifier_text:
-            content += f"\nVERIFIER RESULT ({verifier_reason}, risk={verifier_risk}):\n{verifier_text}\n"
-        content += f"\n{suite_marker}"
+        pieces: List[str] = []
+        if cur:
+            pieces.append(cur["core"])
+        elif hist and hist["entries"]:
+            pieces.append(instr)
+        if hist and hist["entries"]:
+            pieces.append(
+                "EARLIER IMAGES IN THIS CONVERSATION (the raw images are no longer visible to you; "
+                "rely on these analyses when the user asks about them):\n\n"
+                + "\n\n---\n\n".join(hist["entries"])
+            )
+        pieces.extend(notices)
 
-        content = self._trim(content, int(self.valves.max_injected_chars))
-        injected = {"role": self.valves.inject_as_role, "content": content}
-        _insert(messages, injected)
+        if cur:
+            meta_type = cur["meta_type"]
+            needs_followup = bool(cur["any_gate"])
+            missing = cur["missing"]
+            n_marker = cur["n"] + (len(hist["analyzed_ords"]) if hist else 0)
+            any_ocr = bool(cur["any_ocr"]) or bool(hist and hist["any_ocr"])
+        elif hist:
+            meta_type = self._guess_meta_type(
+                user_text, hist["first_text"], hist["first_ocr"]
+            )
+            needs_followup = bool(hist["any_gate"])
+            missing = []
+            n_marker = len(hist["analyzed_ords"])
+            any_ocr = bool(hist["any_ocr"])
+        else:
+            meta_type, needs_followup, missing, n_marker, any_ocr = (
+                "photo",
+                False,
+                [],
+                0,
+                False,
+            )
+
+        injected: Optional[dict] = None
+        if pieces:
+            marker = self._suite_marker(
+                meta_type, needs_followup, missing, n_marker, any_ocr
+            )
+            core = self._trim(
+                "\n\n".join(p for p in pieces if p), int(self.valves.max_injected_chars)
+            )
+            injected = {
+                "role": self.valves.inject_as_role,
+                "content": core + "\n\n" + marker,
+            }
+
+        # --- strip the raw images (text-only models must never see them) ---
+        analyzed_set = set(analyzed)
+        for i in img_idx:
+            names = ", ".join(
+                f"IMAGE {k}" if k in analyzed_set else f"IMAGE {k} (not analyzed)"
+                for k in ords[i]
+            )
+            label = (
+                f"[{names} attached by the user. The analysis is in the system context.]"
+                if analyzed_set & set(ords[i])
+                else f"[{names} attached by the user. The image content is not available.]"
+            )
+            self._strip_images_from_message(messages[i], label)
+
+        if injected:
+            self._inject_message(messages, injected)
         body["messages"] = messages
-        await st("Block-mode vision injected. Continuing with main model.", done=True)
+
+        # --- final status + one log line (counts only, never content) ---
+        if cur:
+            final_status = cur["status"]
+        elif hist and hist["entries"]:
+            if hist.get("reasked"):
+                final_status = (
+                    "Earlier image examined again for your question. "
+                    "Continuing with main model."
+                )
+            elif hist["ran"]:
+                final_status = "Earlier image analyzed. Continuing with main model."
+            else:
+                final_status = (
+                    "Earlier image analysis reused. Continuing with main model."
+                )
+        else:
+            final_status = "Images removed. Continuing with main model."
+        await st(final_status, done=True)
+
+        log.info(
+            "vision-router: model=%s images=%d current=%d history=%d cache_hits=%d analyzed_now=%d errors=%d unreadable=%d reasked=%d",
+            (__model__ or {}).get("id") if isinstance(__model__, dict) else None,
+            total_images,
+            len(resolved.get(last_user, [])),
+            len(hist_items),
+            (cur["hits"] if cur else 0) + (hist["hits"] if hist else 0),
+            (cur["ran"] if cur else 0) + (hist["ran"] if hist else 0),
+            (cur["errors"] if cur else 0) + (hist["errors"] if hist else 0),
+            len(unreadable),
+            hist["reasked"] if hist else 0,
+        )
         return body
